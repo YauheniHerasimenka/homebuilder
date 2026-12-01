@@ -36,3 +36,30 @@ export function autoRoles(walls: Wall[], geometry: Map<number, WallGeometry>): M
 }
 
 export const resolveRole = (w: Wall, auto: Map<number, WallRole>): WallRole => w.role ?? auto.get(w.id) ?? 'exterior';
+
+/**
+ * С какой стороны стены улица: +1 — по нормали (−dir.y, dir.x) от оси a→b, −1 — с противоположной,
+ * 0 — с обеих сторон дом (внутренняя стена). Нужна, чтобы ставить размеры наружных стен снаружи.
+ */
+export function outsideSides(walls: Wall[], geometry: Map<number, WallGeometry>): Map<number, number> {
+  const { rects } = houseFootprint(walls, geometry);
+  const inside = (x: number, y: number) => rects.some((r) => x > r.x0 && x < r.x1 && y > r.y0 && y < r.y1);
+  const out = new Map<number, number>();
+  for (const w of walls) {
+    const g = geometry.get(w.id);
+    if (!g) continue;
+    const n = { x: -g.dir.y, y: g.dir.x };
+    const off = g.thickness / 2 + 5;
+    let plus = 0;
+    let minus = 0;
+    for (let k = 1; k <= 9; k++) {
+      const t = (g.length * k) / 10;
+      const px = g.origin.x + g.dir.x * t;
+      const py = g.origin.y + g.dir.y * t;
+      if (!inside(px + n.x * off, py + n.y * off)) plus++;
+      if (!inside(px - n.x * off, py - n.y * off)) minus++;
+    }
+    out.set(w.id, plus === 0 && minus === 0 ? 0 : plus >= minus ? 1 : -1);
+  }
+  return out;
+}

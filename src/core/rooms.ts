@@ -1,4 +1,5 @@
-import { gridRects, rectGrid, type Grid, type PlanRect } from './foundation';
+import { mergeSides } from './formwork';
+import { gridOutline, gridRects, rectGrid, type Grid, type PlanRect } from './foundation';
 import { orientation, wallCorners, type WallGeometry } from './geometry';
 import type { Point, Wall } from './types';
 
@@ -10,6 +11,15 @@ export interface Room {
   rects: PlanRect[];
   /** Точка для подписи */
   label: Point;
+  /** Внутренние грани стен комнаты: длина в чистоте и направление внутрь комнаты */
+  sides: RoomSide[];
+}
+
+export interface RoomSide {
+  a: Point;
+  b: Point;
+  length: number;
+  inward: Point;
 }
 
 /** Помещения меньше этой площади не считаем (щели между стенами), м² */
@@ -88,7 +98,15 @@ export function findRooms(walls: Wall[], geometry: Map<number, WallGeometry>): R
     // подпись в центре масс, если он внутри комнаты, иначе — в самой «толстой» ячейке
     const c = { x: sx / area, y: sy / area };
     const inside = rects.some((r) => c.x > r.x0 && c.x < r.x1 && c.y > r.y0 && c.y < r.y1);
-    rooms.push({ id: 0, areaM2: area / 1e6, rects, label: inside ? c : { x: best.x, y: best.y } });
+    const inRoom = (p: Point) => rects.some((r) => p.x > r.x0 && p.x < r.x1 && p.y > r.y0 && p.y < r.y1);
+    const sides: RoomSide[] = mergeSides(gridOutline(cells)).map((sd) => {
+      const dir = { x: (sd.b.x - sd.a.x) / sd.length, y: (sd.b.y - sd.a.y) / sd.length };
+      const n = { x: -dir.y, y: dir.x };
+      const mid = { x: (sd.a.x + sd.b.x) / 2, y: (sd.a.y + sd.b.y) / 2 };
+      const inward = inRoom({ x: mid.x + n.x * 5, y: mid.y + n.y * 5 }) ? n : { x: -n.x, y: -n.y };
+      return { a: sd.a, b: sd.b, length: sd.length, inward };
+    });
+    rooms.push({ id: 0, areaM2: area / 1e6, rects, label: inside ? c : { x: best.x, y: best.y }, sides });
   }
 
   // нумерация сверху вниз, слева направо

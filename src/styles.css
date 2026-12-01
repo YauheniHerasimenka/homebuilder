@@ -26,6 +26,7 @@
   --extra-slab: rgba(120, 126, 135, 0.18);
   --room-fill: rgba(80, 160, 120, 0.08);
   --room-text: #3d7a5c;
+  --inner-dim: #c76a12;
   --wall-bearing: #c4bba6;
   color-scheme: light;
 }
@@ -59,6 +60,7 @@
     --extra-slab: rgba(160, 166, 175, 0.16);
     --room-fill: rgba(110, 200, 150, 0.07);
     --room-text: #8fd3b0;
+    --inner-dim: #f0a050;
     --wall-bearing: #6a6457;
     color-scheme: dark;
   }
@@ -877,4 +879,16 @@ button.primary:disabled {
 }
 .plan.tool-wall .opening {
   cursor: grab;
+}
+
+/* внутренние размеры комнат (в чистоте) */
+.dim.inner {
+  fill: var(--inner-dim);
+  font-size: 10.5px;
+}
+
+.snap-magnet {
+  fill: none;
+  stroke: #d0381c;
+  stroke-width: 2;
 }

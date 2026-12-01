@@ -17,6 +17,7 @@ import {
 import { computeMasonryRebar, DEFAULT_MASONRY_REBAR, type MasonryRebarSettings } from './core/masonryRebar';
 import { axisLength } from './core/geometry';
 import { findRooms } from './core/rooms';
+import { outsideSides } from './core/wallRoles';
 import { keepOpenings } from './core/edit';
 import { alignToRows, clampOpening, type OpeningLimits } from './core/openings';
 import { STANDARD_PRESETS } from './core/presets';
@@ -139,6 +140,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
   const [wallsDraft, setWallsDraft] = useState<Wall[] | null>(null);
   const walls = wallsDraft ?? project.walls;
 
+  const [magnet, setMagnet] = usePersistentState<{ on: boolean }>('homebuilder.magnet', { on: false });
   const [selection, setSelection] = useState<Selection>(null);
   const [tool, setTool] = useState<Tool>('wall');
   const [viewMode, setViewMode] = useState<ViewMode>('split');
@@ -205,6 +207,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
 
   const roles = useMemo(() => new Map(estimate.walls.map((w) => [w.wallId, w.role])), [estimate.walls]);
   const rooms = useMemo(() => findRooms(walls, estimate.geometry), [walls, estimate.geometry]);
+  const outerSide = useMemo(() => outsideSides(walls, estimate.geometry), [walls, estimate.geometry]);
   const roomsArea = rooms.reduce((a, r) => a + r.areaM2, 0);
   const autoRoleOf = (id: number) => estimate.walls.find((w) => w.wallId === id)?.autoRole ?? 'exterior';
   const sameBlock = (a: BlockSize, b: BlockSize) =>
@@ -627,6 +630,14 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
               ↷
             </button>
           </div>
+          <button
+            type="button"
+            className={magnet.on ? 'on' : ''}
+            onClick={() => setMagnet((m) => ({ on: !m.on }))}
+            title="Магнит: длины стен кратны половине блока по наружному размеру — без кривых подрезок"
+          >
+            🧲 Магнит
+          </button>
           <button type="button" onClick={() => setFitToken((t) => t + 1)}>
             Вписать
           </button>
@@ -676,6 +687,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 foundation={foundation}
                 roles={roles}
                 rooms={rooms}
+                outerSide={outerSide}
                 selection={selection}
                 tool={tool}
                 newWallThickness={cfg.defaultBlock.thickness}
@@ -690,6 +702,11 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                   setWallsDraft(null);
                   history.set((p) => ({ ...p, walls: ws, openings: keepOpenings(p.walls, ws, p.openings) }));
                 }}
+                magnet={
+                  magnet.on
+                    ? { length: cfg.defaultBlock.length, thickness: cfg.defaultBlock.thickness, joint: cfg.joint }
+                    : null
+                }
                 onOpeningPreview={setDraft}
                 onOpeningCommit={(op) => {
                   setDraft(null);

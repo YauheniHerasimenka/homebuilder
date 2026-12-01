@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } f
 import type { FoundationResult } from '../core/foundation';
 import type { Room } from '../core/rooms';
 import { moveWall, shortestWall, stretchWall } from '../core/edit';
+import { halvesFor, halvesLabel, magnetAxisLength, type MagnetBlock } from '../core/magnet';
 import { axisLength, dist, orientation, samePoint, wallCorners, type WallGeometry } from '../core/geometry';
 import type { Opening, OpeningKind, Point, SlabArea, Wall, WallRole } from '../core/types';
 
@@ -14,6 +15,8 @@ interface Props {
   geometry: Map<number, WallGeometry>;
   foundation: FoundationResult | null;
   roles: Map<number, WallRole>;
+  /** С какой стороны стены улица (+1/−1), 0 — внутренняя стена */
+  outerSide: Map<number, number>;
   rooms: Room[];
   selection: Selection;
   tool: Tool;
@@ -33,6 +36,8 @@ interface Props {
   onWallsCommit: (walls: Wall[]) => void;
   onOpeningPreview: (op: Opening) => void;
   onOpeningCommit: (op: Opening | null) => void;
+  /** Магнит: блок для новых стен и шов; null — выключен */
+  magnet: MagnetBlock | null;
 }
 
 interface View {
@@ -42,7 +47,7 @@ interface View {
   oy: number;
 }
 
-type SnapKind = 'endpoint' | 'axis' | 'align' | 'grid';
+type SnapKind = 'endpoint' | 'axis' | 'align' | 'grid' | 'magnet';
 interface Snap {
   pt: Point;
   kind: SnapKind;
@@ -296,7 +301,7 @@ export function PlanEditor(props: Props) {
       }
       return;
     }
-    const s = computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale);
+    const s = computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale, props.magnet);
     setSnap(s);
     if (!chain) {
       setChain({ start: s.pt, first: s.pt });
@@ -339,7 +344,7 @@ export function PlanEditor(props: Props) {
       setView((v) => ({ ...v, ox: v.ox + dx, oy: v.oy + dy }));
       return;
     }
-    if (tool === 'wall') setSnap(computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale));
+    if (tool === 'wall') setSnap(computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale, props.magnet));
     if (tool === 'window' || tool === 'door') setPlace(findPlacement(toWorld(e), walls, placeWidth, view.scale));
     if (tool === 'slab') setSlabCursor(slabSnap(toWorld(e)));
   }
@@ -380,9 +385,26 @@ export function PlanEditor(props: Props) {
     const dot = (a: Point, b: Point) => a.x * b.x + a.y * b.y;
     const others = drag.walls.filter((x) => x.id !== w.id).flatMap((x) => [x.a, x.b]);
 
+    const mag = (x: Wall): MagnetBlock | null =>
+      props.magnet ? { length: x.block.length, thickness: x.block.thickness, joint: props.magnet.joint } : null;
+
     if (drag.kind === 'move') {
       const c0 = dot(w.a, n);
-      const c = snapValue(c0 + dot(delta, n), others.map((q) => dot(q, n)));
+      let c = snapValue(c0 + dot(delta, n), others.map((q) => dot(q, n)));
+      // магнит: длина примыкающей поперечной стены — кратна половине блока
+      const nb = drag.walls.find(
+        (x) =>
+          x.id !== w.id &&
+          orientation(x) !== orientation(w) &&
+          [x.a, x.b].some((q) => samePoint(q, w.a) || samePoint(q, w.b)),
+      );
+      const m = nb && mag(nb);
+      if (nb && m) {
+        const far = [nb.a, nb.b].find((q) => !samePoint(q, w.a) && !samePoint(q, w.b)) ?? nb.a;
+        const cf = dot(far, n);
+        const raw = c0 + dot(delta, n) - cf;
+        c = cf + Math.sign(raw || 1) * magnetAxisLength(raw, m).length;
+      }
       const next = moveWall(drag.walls, w.id, c - c0);
       if (shortestWall(next) < 100) return;
       drag.lastWalls = next;
@@ -391,7 +413,13 @@ export function PlanEditor(props: Props) {
       const pt = w[drag.end];
       const t0 = dot(pt, dir);
       const cands = others.filter((q) => !samePoint(q, pt)).map((q) => dot(q, dir));
-      const t = snapValue(t0 + dot(delta, dir), cands);
+      let t = snapValue(t0 + dot(delta, dir), cands);
+      const m = mag(w);
+      if (m) {
+        const tOther = dot(w[drag.end === 'a' ? 'b' : 'a'], dir);
+        const raw = t0 + dot(delta, dir) - tOther;
+        t = tOther + Math.sign(raw || 1) * magnetAxisLength(raw, m).length;
+      }
       const next = stretchWall(drag.walls, w.id, drag.end, t - t0);
       if (shortestWall(next) < 100) return;
       drag.lastWalls = next;
@@ -557,16 +585,22 @@ export function PlanEditor(props: Props) {
           return <OpeningSymbol key={`op${op.id}`} op={op} wall={w} S={S} scale={view.scale} selected={sel} />;
         })}
 
-        {walls.map((w) => (
-          <Dimension
-            key={`dim${w.id}`}
-            a={S(w.a)}
-            b={S(w.b)}
-            offset={(w.block.thickness / 2) * view.scale + 12}
-            text={String(Math.round(dist(w.a, w.b)))}
-            muted={selection != null && !(selection.kind === 'wall' && selection.id === w.id)}
-          />
-        ))}
+        {walls.map((w) => {
+          // размер по оси: у наружных стен — снаружи; у внутренних — только у выбранной
+          const sel = selection?.kind === 'wall' && selection.id === w.id;
+          const side = props.outerSide.get(w.id) ?? 1;
+          if (side === 0 && !sel) return null;
+          return (
+            <Dimension
+              key={`dim${w.id}`}
+              a={S(w.a)}
+              b={S(w.b)}
+              offset={(side || 1) * ((w.block.thickness / 2) * view.scale + 12)}
+              text={String(Math.round(dist(w.a, w.b)))}
+              muted={selection != null && !sel}
+            />
+          );
+        })}
 
         {tool === 'select' &&
           selection?.kind === 'wall' &&
@@ -592,12 +626,24 @@ export function PlanEditor(props: Props) {
           })()}
 
         {selOpening && wallById.get(selOpening.wallId) && (
-          <OpeningDims op={selOpening} wall={wallById.get(selOpening.wallId)!} S={S} scale={view.scale} />
+          <OpeningDims
+            op={selOpening}
+            wall={wallById.get(selOpening.wallId)!}
+            S={S}
+            scale={view.scale}
+            side={props.outerSide.get(selOpening.wallId) || 1}
+          />
         )}
         {ghost && wallById.get(ghost.wallId) && (
           <>
             <OpeningSymbol op={ghost} wall={wallById.get(ghost.wallId)!} S={S} scale={view.scale} selected ghost />
-            <OpeningDims op={ghost} wall={wallById.get(ghost.wallId)!} S={S} scale={view.scale} />
+            <OpeningDims
+              op={ghost}
+              wall={wallById.get(ghost.wallId)!}
+              S={S}
+              scale={view.scale}
+              side={props.outerSide.get(ghost.wallId) || 1}
+            />
           </>
         )}
 
@@ -608,8 +654,37 @@ export function PlanEditor(props: Props) {
             thickness={newWallThickness}
             S={S}
             scale={view.scale}
-            text={typed ? `${typed}▌` : String(Math.round(dist(chain.start, previewEnd)))}
+            text={
+              typed
+                ? `${typed}▌`
+                : props.magnet
+                  ? `${Math.round(dist(chain.start, previewEnd))} · ${halvesLabel(halvesFor(dist(chain.start, previewEnd), props.magnet))}`
+                  : String(Math.round(dist(chain.start, previewEnd)))
+            }
           />
+        )}
+
+        {props.rooms.flatMap((room) =>
+          room.sides.map((sd, i) => {
+            const a = S(sd.a);
+            const b = S(sd.b);
+            // Dimension сдвигает подпись по нормали (−dy, dx) — порядок концов выбираем так, чтобы она смотрела внутрь
+            const len = sd.length || 1;
+            const nx = -(sd.b.y - sd.a.y) / len;
+            const ny = (sd.b.x - sd.a.x) / len;
+            const inwardSame = nx * sd.inward.x + ny * sd.inward.y > 0;
+            return (
+              <Dimension
+                key={`in${room.id}-${i}`}
+                a={inwardSame ? a : b}
+                b={inwardSame ? b : a}
+                offset={10}
+                text={String(Math.round(sd.length))}
+                muted={false}
+                inner
+              />
+            );
+          }),
         )}
 
         {props.rooms.map((room) => {
@@ -751,10 +826,12 @@ function OpeningSymbol(props: {
 }
 
 /** Размеры от проёма до концов стены (по оси) — на внутренней стороне. */
-function OpeningDims({ op, wall, S, scale }: { op: Opening; wall: Wall; S: (p: Point) => Point; scale: number }) {
+function OpeningDims(props: { op: Opening; wall: Wall; S: (p: Point) => Point; scale: number; side: number }) {
+  const { op, wall, S, scale, side } = props;
   const { len, dir } = wallDir(wall);
   const p = (t: number) => S({ x: wall.a.x + dir.x * t, y: wall.a.y + dir.y * t });
-  const off = -((wall.block.thickness / 2) * scale + 12);
+  // снаружи, дальше размера стены по оси
+  const off = side * ((wall.block.thickness / 2) * scale + 34);
   const right = len - op.offset - op.width;
   return (
     <g>
@@ -765,7 +842,7 @@ function OpeningDims({ op, wall, S, scale }: { op: Opening; wall: Wall; S: (p: P
   );
 }
 
-function computeSnap(raw: Point, walls: Wall[], start: Point | null, scale: number): Snap {
+function computeSnap(raw: Point, walls: Wall[], start: Point | null, scale: number, magnet: MagnetBlock | null = null): Snap {
   const tol = SNAP_PX / scale;
   const step = niceStep(8 / scale);
 
@@ -792,6 +869,12 @@ function computeSnap(raw: Point, walls: Wall[], start: Point | null, scale: numb
     const fixed = horiz ? start.y : start.x;
     let value = origin + Math.round((free - origin) / step) * step;
     let kind: SnapKind = 'grid';
+    if (magnet) {
+      // длина по оси — такая, чтобы наружный размер укладывался целыми и половинками
+      const d = free - origin;
+      value = origin + Math.sign(d || 1) * magnetAxisLength(d, magnet).length;
+      kind = 'magnet';
+    }
     let bestC = tol;
     const cand = (v: number, k: SnapKind) => {
       const d = Math.abs(v - free);
@@ -806,7 +889,7 @@ function computeSnap(raw: Point, walls: Wall[], start: Point | null, scale: numb
       if (horiz && o === 'v' && fixed >= Math.min(w.a.y, w.b.y) && fixed <= Math.max(w.a.y, w.b.y)) cand(w.a.x, 'axis');
       if (!horiz && o === 'h' && fixed >= Math.min(w.a.x, w.b.x) && fixed <= Math.max(w.a.x, w.b.x)) cand(w.a.y, 'axis');
     }
-    for (const w of walls) for (const p of [w.a, w.b]) cand(horiz ? p.x : p.y, 'align');
+    if (!magnet) for (const w of walls) for (const p of [w.a, w.b]) cand(horiz ? p.x : p.y, 'align');
     return { pt: horiz ? { x: value, y: fixed } : { x: fixed, y: value }, kind };
   }
 
@@ -864,8 +947,16 @@ function Grid({ view, w, h }: { view: View; w: number; h: number }) {
   );
 }
 
-function Dimension(props: { a: Point; b: Point; offset: number; text: string; muted: boolean; accent?: boolean }) {
-  const { a, b, offset, text, muted, accent } = props;
+function Dimension(props: {
+  a: Point;
+  b: Point;
+  offset: number;
+  text: string;
+  muted: boolean;
+  accent?: boolean;
+  inner?: boolean;
+}) {
+  const { a, b, offset, text, muted, accent, inner } = props;
   const len = Math.hypot(b.x - a.x, b.y - a.y);
   if (len < 24) return null;
   const dx = (b.x - a.x) / len;
@@ -876,7 +967,7 @@ function Dimension(props: { a: Point; b: Point; offset: number; text: string; mu
   let angle = (Math.atan2(dy, dx) * 180) / Math.PI;
   if (angle > 90) angle -= 180;
   if (angle <= -90) angle += 180;
-  const cls = `dim${muted ? ' muted' : ''}${accent ? ' accent' : ''}`;
+  const cls = `dim${muted ? ' muted' : ''}${accent ? ' accent' : ''}${inner ? ' inner' : ''}`;
   if (!accent) {
     return (
       <text x={mx} y={my} transform={`rotate(${angle} ${mx} ${my})`} className={cls}>
@@ -927,6 +1018,7 @@ function Preview(props: {
 }
 
 function SnapMarker({ p, kind }: { p: Point; kind: SnapKind }) {
+  if (kind === 'magnet') return <circle cx={p.x} cy={p.y} r={6} className="snap snap-magnet" />;
   if (kind === 'endpoint') return <rect x={p.x - 6} y={p.y - 6} width={12} height={12} className="snap snap-strong" />;
   if (kind === 'axis')
     return <path d={`M${p.x},${p.y - 7}L${p.x + 7},${p.y}L${p.x},${p.y + 7}L${p.x - 7},${p.y}Z`} className="snap snap-strong" />;

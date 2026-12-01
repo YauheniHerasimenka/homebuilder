@@ -117,7 +117,7 @@ function gridArea(g: Grid): number {
 }
 
 /** Граница области: стороны ячеек, за которыми снаружи. */
-function gridOutline(g: Grid): [Point, Point][] {
+export function gridOutline(g: Grid): [Point, Point][] {
   const nx = g.xs.length - 1;
   const ny = g.ys.length - 1;
   const at = (i: number, j: number) => i >= 0 && j >= 0 && i < nx && j < ny && g.inside[i][j];
