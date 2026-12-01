@@ -1,0 +1,618 @@
+import { Edges, OrbitControls } from '@react-three/drei';
+import { Canvas, useThree, type ThreeEvent } from '@react-three/fiber';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import type { OpeningResult, RingResult } from '../core/estimate';
+import type { FoundationResult, PlanRect } from '../core/foundation';
+import type { BaseCourseResult } from '../core/baseCourse';
+import type { RebarLine } from '../core/rebar';
+import type { WallGeometry } from '../core/geometry';
+import { applyDrag, openingName, type DragMode, type OpeningLimits } from '../core/openings';
+import type { Opening, PieceKind, PlacedBlock } from '../core/types';
+
+const MM = 0.001;
+/** Визуальный зазор между блоками, мм — чтобы были видны швы */
+const GAP = 5;
+const SELECT_TINT = new THREE.Color('#4f8fe8');
+const ACCENT = '#2f7de1';
+
+export const KIND_COLORS: Record<PieceKind, string> = {
+  whole: '#d9d5c9',
+  'cut-new': '#e8a05c',
+  'cut-offcut': '#7db67a',
+};
+const U_COLOR = '#a58bd6';
+
+export const KIND_LABELS: Record<PieceKind, string> = {
+  whole: 'целый блок',
+  'cut-new': 'добор из нового блока',
+  'cut-offcut': 'добор из обрезка',
+};
+
+interface Props {
+  blocks: PlacedBlock[];
+  geometry: Map<number, WallGeometry>;
+  openings: OpeningResult[];
+  openingData: Map<number, Opening>;
+  foundation: FoundationResult | null;
+  rebarLines: RebarLine[] | null;
+  slabSeeThrough: boolean;
+  /** Армирование кладки (y — от низа кладки) */
+  masonryLines: RebarLine[] | null;
+  rings: RingResult[];
+  baseCourse: BaseCourseResult | null;
+  /** Насколько армопояс выше кладки, мм */
+  ringHeight: number;
+  height: number;
+  maxRow: number | null;
+  selectedWallId: number | null;
+  selectedOpeningId: number | null;
+  fitToken: number;
+  limitsFor: (op: Opening) => OpeningLimits;
+  onSelectWall: (id: number) => void;
+  onSelectOpening: (id: number) => void;
+  onWallMenu: (id: number, clientX: number, clientY: number) => void;
+  onOpeningMenu: (id: number, clientX: number, clientY: number) => void;
+  onOpeningDrag: (op: Opening) => void;
+  onOpeningDragEnd: (op: Opening | null) => void;
+}
+
+/** Точка на стене (вдоль кладки along, высота y) → мир three.js: план (x, y) → (X, Z), высота → Y. */
+function wallPoint(g: WallGeometry, along: number, y: number) {
+  return { x: (g.origin.x + g.dir.x * along) * MM, y: y * MM, z: (g.origin.y + g.dir.y * along) * MM };
+}
+const wallRotY = (g: WallGeometry) => Math.atan2(-g.dir.y, g.dir.x);
+
+interface Bounds {
+  cx: number;
+  cz: number;
+  size: number;
+  h: number;
+}
+
+type Hover = { type: 'block'; b: PlacedBlock } | { type: 'opening'; o: OpeningResult } | null;
+
+export function Viewer3D(props: Props) {
+  const { blocks, geometry, openings, height, maxRow, fitToken, foundation } = props;
+  /** Верх плиты (0 — земля); на нём гидроизоляция и раствор, выше — кладка */
+  const slabTop = foundation ? foundation.top : 0;
+  const base = slabTop + (props.baseCourse?.height ?? 0);
+  const [hover, setHover] = useState<Hover>(null);
+  const [dragging, setDragging] = useState(false);
+
+  const visible = useMemo(
+    () => (maxRow == null ? blocks : blocks.filter((b) => b.row < maxRow)),
+    [blocks, maxRow],
+  );
+  useEffect(() => {
+    if (!dragging) setHover(null);
+  }, [visible, dragging]);
+
+  const bounds = useMemo<Bounds>(() => {
+    const pts = [...geometry.values()].flatMap((g) => [
+      g.origin,
+      { x: g.origin.x + g.dir.x * g.length, y: g.origin.y + g.dir.y * g.length },
+    ]);
+    const top = height + base + props.ringHeight;
+    if (!pts.length) return { cx: 0, cz: 0, size: 10, h: top * MM };
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    return {
+      cx: ((minX + maxX) / 2) * MM,
+      cz: ((minY + maxY) / 2) * MM,
+      size: Math.max(maxX - minX, maxY - minY, 2000) * MM,
+      h: top * MM,
+    };
+  }, [geometry, height, base, props.ringHeight]);
+
+  const hoverOpening = hover?.type === 'opening' ? props.openingData.get(hover.o.id) : undefined;
+
+  return (
+    <div className="viewer">
+      <Canvas camera={{ fov: 40, near: 0.05, far: 2000, position: [4, 6, 14] }} dpr={[1, 2]}>
+        <hemisphereLight args={['#ffffff', '#9a9a9a', 1.1]} />
+        <directionalLight position={[8, 14, 10]} intensity={1.5} />
+        <directionalLight position={[-10, 6, -8]} intensity={0.6} />
+        {foundation && <Slab f={foundation} seeThrough={props.slabSeeThrough || !!props.rebarLines} />}
+        {props.rebarLines && <Rebar lines={props.rebarLines} />}
+        {props.baseCourse && <BaseLayers bc={props.baseCourse} geometry={geometry} y0={slabTop} />}
+        <group position={[0, base * MM, 0]}>
+        {props.masonryLines && <Rebar lines={props.masonryLines} color="#111111" />}
+        <MonolithRings rings={props.rings} geometry={geometry} seeThrough={!!props.masonryLines} />
+        <Blocks
+          blocks={visible}
+          seeThrough={!!props.masonryLines}
+          geometry={geometry}
+          selectedWallId={props.selectedWallId}
+          onHover={(b) => !dragging && setHover(b ? { type: 'block', b } : null)}
+          onSelectWall={props.onSelectWall}
+          onWallMenu={props.onWallMenu}
+        />
+        {hover?.type === 'block' && geometry.get(hover.b.wallId) && (
+          <Highlight b={hover.b} g={geometry.get(hover.b.wallId)!} />
+        )}
+        <Openings {...props} setDragging={setDragging} onHover={(o) => !dragging && setHover(o ? { type: 'opening', o } : null)} />
+        </group>
+        <gridHelper
+          args={[Math.ceil(bounds.size + 20), Math.ceil(bounds.size + 20), '#8a8a8a', '#b5b5b5']}
+          position={[bounds.cx, -0.001, bounds.cz]}
+        />
+        <OrbitControls makeDefault enableDamping dampingFactor={0.12} />
+        <FitCamera bounds={bounds} token={fitToken} />
+      </Canvas>
+
+      <div className="legend">
+        {(Object.keys(KIND_COLORS) as PieceKind[]).map((k) => (
+          <span key={k}>
+            <i style={{ background: KIND_COLORS[k] }} />
+            {KIND_LABELS[k]}
+          </span>
+        ))}
+        <span>
+          <i style={{ background: U_COLOR }} />
+          U-блок (перемычки, армопояс)
+        </span>
+        {foundation && (
+          <span>
+            <i style={{ background: '#a3a7ad' }} />
+            плита · <i style={{ background: '#d6bf8a' }} />
+            подушка · сетка — уровень земли
+          </span>
+        )}
+      </div>
+
+      {hover?.type === 'block' && (
+        <div className="hover-card">
+          <strong>
+            {hover.b.material === 'u' ? 'U-блок ' : ''}
+            {Math.round(hover.b.length)}×{Math.round(hover.b.height)}×{hover.b.thickness} мм
+          </strong>
+          <span>
+            Стена {hover.b.wallId} · ряд {hover.b.row + 1} · {KIND_LABELS[hover.b.kind]}
+          </span>
+          <span>
+            От начала кладки: {Math.round(hover.b.x)} мм · блок №{hover.b.stock + 1}
+          </span>
+        </div>
+      )}
+      {hover?.type === 'opening' && hoverOpening && (
+        <div className="hover-card">
+          <strong>
+            {openingName(hoverOpening)}: {hoverOpening.width}×{hoverOpening.height} мм
+          </strong>
+          <span>
+            {hoverOpening.kind === 'window' ? `Низ ${hoverOpening.sill} мм от чистого пола · ` : ''}
+            отступ {hoverOpening.offset} мм от начала стены
+          </span>
+          <span>Тяните проём или ручки на краях · ПКМ — параметры</span>
+        </div>
+      )}
+      <div className="viewer-hint">ЛКМ — вращать · ПКМ (тянуть) — двигать · ПКМ по стене/проёму — параметры · колесо — масштаб</div>
+    </div>
+  );
+}
+
+function BaseLayers({
+  bc,
+  geometry,
+  y0,
+}: {
+  bc: BaseCourseResult;
+  geometry: Map<number, WallGeometry>;
+  y0: number;
+}) {
+  const mortarH = bc.height - bc.waterproofHeight;
+  const box = (wallId: number, x0: number, x1: number, yb: number, yt: number, extra: number, key: string, color: string) => {
+    const g = geometry.get(wallId);
+    if (!g || yt - yb <= 0) return null;
+    const p = wallPoint(g, (x0 + x1) / 2, (yb + yt) / 2);
+    return (
+      <mesh
+        key={key}
+        position={[p.x, p.y, p.z]}
+        rotation={[0, wallRotY(g), 0]}
+        scale={[(x1 - x0 + 2 * extra) * MM, (yt - yb) * MM, (g.thickness + 2 * extra) * MM]}
+        raycast={() => null}
+      >
+        <boxGeometry args={[1, 1, 1]} />
+        <meshStandardMaterial color={color} roughness={1} />
+      </mesh>
+    );
+  };
+  return (
+    <group>
+      {bc.waterproofSegments.map((sg, i) =>
+        box(sg.wallId, sg.x0, sg.x1, y0, y0 + bc.waterproofHeight, bc.margin, `wp${i}`, '#2a2c30'),
+      )}
+      {bc.mortarSegments.map((sg, i) =>
+        box(sg.wallId, sg.x0, sg.x1, y0 + bc.waterproofHeight, y0 + bc.waterproofHeight + mortarH, 0, `m${i}`, '#b9b4a6'),
+      )}
+    </group>
+  );
+}
+
+function MonolithRings({
+  rings,
+  geometry,
+  seeThrough,
+}: {
+  rings: RingResult[];
+  geometry: Map<number, WallGeometry>;
+  seeThrough: boolean;
+}) {
+  return (
+    <group>
+      {rings
+        .filter((r) => r.kind === 'monolith')
+        .map((r) => {
+          const g = geometry.get(r.wallId);
+          if (!g) return null;
+          const p = wallPoint(g, (r.rect.x0 + r.rect.x1) / 2, (r.rect.y0 + r.rect.y1) / 2);
+          return (
+            <mesh
+              key={r.wallId}
+              position={[p.x, p.y, p.z]}
+              rotation={[0, wallRotY(g), 0]}
+              scale={[(r.rect.x1 - r.rect.x0) * MM, (r.rect.y1 - r.rect.y0) * MM, g.thickness * MM]}
+              raycast={() => null}
+            >
+              <boxGeometry args={[1, 1, 1]} />
+              <meshStandardMaterial
+                key={seeThrough ? 'see-through' : 'solid'}
+                color="#9fa4ab"
+                roughness={0.95}
+                transparent={seeThrough}
+                opacity={seeThrough ? 0.3 : 1}
+                depthWrite={!seeThrough}
+              />
+            </mesh>
+          );
+        })}
+    </group>
+  );
+}
+
+function Rebar({ lines, color = '#c0462b' }: { lines: RebarLine[]; color?: string }) {
+  const geom = useMemo(() => {
+    const pos = new Float32Array(lines.length * 6);
+    lines.forEach((l, i) => {
+      pos.set([l.a.x * MM, l.y * MM, l.a.y * MM, l.b.x * MM, l.y * MM, l.b.y * MM], i * 6);
+    });
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    return g;
+  }, [lines]);
+  useEffect(() => () => geom.dispose(), [geom]);
+  return (
+    <lineSegments geometry={geom} raycast={() => null}>
+      <lineBasicMaterial color={color} />
+    </lineSegments>
+  );
+}
+
+function Slab({ f, seeThrough }: { f: FoundationResult; seeThrough: boolean }) {
+  const box = (r: PlanRect, y0: number, y1: number) => ({
+    position: [((r.x0 + r.x1) / 2) * MM, ((y0 + y1) / 2) * MM, ((r.y0 + r.y1) / 2) * MM] as [number, number, number],
+    scale: [(r.x1 - r.x0) * MM, (y1 - y0) * MM, (r.y1 - r.y0) * MM] as [number, number, number],
+  });
+  return (
+    <group>
+      {f.slab.map((r, i) => (
+        <mesh key={`s${i}`} {...box(r, f.bottom, f.top)} raycast={() => null}>
+          <boxGeometry args={[1, 1, 1]} />
+          {/* key: смена прозрачности требует нового материала, иначе three.js её не применяет */}
+          <meshStandardMaterial
+            key={seeThrough ? 'see-through' : 'solid'}
+            color="#a3a7ad"
+            roughness={0.95}
+            transparent={seeThrough}
+            opacity={seeThrough ? 0.25 : 1}
+            depthWrite={!seeThrough}
+          />
+        </mesh>
+      ))}
+      {f.cushion.map((r, i) => (
+        <mesh key={`c${i}`} {...box(r, f.cushionBottom, f.bottom)} raycast={() => null}>
+          <boxGeometry args={[1, 1, 1]} />
+          <meshStandardMaterial color="#d6bf8a" roughness={1} transparent opacity={0.55} depthWrite={false} />
+        </mesh>
+      ))}
+    </group>
+  );
+}
+
+function Openings(
+  props: Props & { setDragging: (v: boolean) => void; onHover: (o: OpeningResult | null) => void },
+) {
+  const { openings, geometry, openingData, selectedOpeningId } = props;
+  const camera = useThree((s) => s.camera);
+  const gl = useThree((s) => s.gl);
+  const controls = useThree((s) => s.controls) as unknown as { enabled: boolean } | null;
+
+  function startDrag(e: ThreeEvent<PointerEvent>, id: number, mode: DragMode) {
+    if (e.button !== 0) return;
+    const op = openingData.get(id);
+    const g = op && geometry.get(op.wallId);
+    if (!op || !g) return;
+    e.stopPropagation();
+    props.onSelectOpening(id);
+
+    const dirW = new THREE.Vector3(g.dir.x, 0, g.dir.y);
+    const normal = new THREE.Vector3(-g.dir.y, 0, g.dir.x);
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(
+      normal,
+      new THREE.Vector3(g.origin.x * MM, 0, g.origin.y * MM),
+    );
+    const start = e.ray.intersectPlane(plane, new THREE.Vector3());
+    if (!start) return;
+
+    const lim = props.limitsFor(op);
+    const raycaster = new THREE.Raycaster();
+    const ndc = new THREE.Vector2();
+    let last: Opening | null = null;
+    if (controls) controls.enabled = false;
+    props.setDragging(true);
+
+    const move = (ev: PointerEvent) => {
+      const r = gl.domElement.getBoundingClientRect();
+      ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+      raycaster.setFromCamera(ndc, camera);
+      const hit = raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+      if (!hit) return;
+      const d = hit.sub(start);
+      last = applyDrag(op, mode, d.dot(dirW) / MM, d.y / MM, lim);
+      props.onOpeningDrag(last);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      if (controls) controls.enabled = true;
+      props.setDragging(false);
+      document.body.style.cursor = '';
+      props.onOpeningDragEnd(last);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  }
+
+  const setCursor = (c: string) => () => {
+    document.body.style.cursor = c;
+  };
+
+  return (
+    <group>
+      {openings.map((o) => {
+        const g = geometry.get(o.wallId);
+        if (!g) return null;
+        const { rect } = o;
+        const w = rect.x1 - rect.x0;
+        const h = rect.y1 - rect.y0;
+        const c = wallPoint(g, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2);
+        const rotY = wallRotY(g);
+        const sel = o.id === selectedOpeningId;
+        const color = o.kind === 'window' ? '#7fb8e8' : '#9c6b43';
+        return (
+          <group key={o.id}>
+            <mesh
+              position={[c.x, c.y, c.z]}
+              rotation={[0, rotY, 0]}
+              scale={[w * MM, h * MM, (g.thickness + 6) * MM]}
+              onPointerDown={(e) => startDrag(e, o.id, 'move')}
+              onPointerOver={(e) => {
+                e.stopPropagation();
+                props.onHover(o);
+                document.body.style.cursor = 'move';
+              }}
+              onPointerOut={() => {
+                props.onHover(null);
+                document.body.style.cursor = '';
+              }}
+              onContextMenu={(e) => {
+                if (e.delta > 4) return;
+                e.stopPropagation();
+                e.nativeEvent.preventDefault();
+                props.onOpeningMenu(o.id, e.nativeEvent.clientX, e.nativeEvent.clientY);
+              }}
+            >
+              <boxGeometry args={[1, 1, 1]} />
+              <meshStandardMaterial
+                color={color}
+                transparent
+                opacity={sel ? 0.55 : o.kind === 'window' ? 0.3 : 0.45}
+                depthWrite={false}
+                emissive={sel ? ACCENT : '#000000'}
+                emissiveIntensity={sel ? 0.35 : 0}
+              />
+              <Edges color={sel ? ACCENT : o.kind === 'window' ? '#3d7fb8' : '#6b4527'} />
+            </mesh>
+            {sel && (
+              <Handles
+                o={o}
+                g={g}
+                onStart={(e, mode) => startDrag(e, o.id, mode)}
+                onCursor={setCursor}
+              />
+            )}
+          </group>
+        );
+      })}
+    </group>
+  );
+}
+
+function Handles({
+  o,
+  g,
+  onStart,
+  onCursor,
+}: {
+  o: OpeningResult;
+  g: WallGeometry;
+  onStart: (e: ThreeEvent<PointerEvent>, mode: DragMode) => void;
+  onCursor: (c: string) => () => void;
+}) {
+  const { rect } = o;
+  const xm = (rect.x0 + rect.x1) / 2;
+  const ym = (rect.y0 + rect.y1) / 2;
+  const items: { mode: DragMode; along: number; y: number; cursor: string }[] = [
+    { mode: 'left', along: rect.x0, y: ym, cursor: 'ew-resize' },
+    { mode: 'right', along: rect.x1, y: ym, cursor: 'ew-resize' },
+    { mode: 'top', along: xm, y: rect.y1, cursor: 'ns-resize' },
+  ];
+  if (o.kind === 'window') items.push({ mode: 'bottom', along: xm, y: rect.y0, cursor: 'ns-resize' });
+  const rotY = wallRotY(g);
+  const s = 130 * MM;
+
+  return (
+    <>
+      {items.map((it) => {
+        const p = wallPoint(g, it.along, it.y);
+        return (
+          <mesh
+            key={it.mode}
+            position={[p.x, p.y, p.z]}
+            rotation={[0, rotY, 0]}
+            scale={[s, s, (g.thickness + 120) * MM]}
+            onPointerDown={(e) => onStart(e, it.mode)}
+            onPointerOver={(e) => {
+              e.stopPropagation();
+              onCursor(it.cursor)();
+            }}
+            onPointerOut={onCursor('')}
+          >
+            <boxGeometry args={[1, 1, 1]} />
+            <meshStandardMaterial color={ACCENT} emissive={ACCENT} emissiveIntensity={0.4} />
+          </mesh>
+        );
+      })}
+    </>
+  );
+}
+
+function Blocks({
+  blocks,
+  seeThrough,
+  geometry,
+  selectedWallId,
+  onHover,
+  onSelectWall,
+  onWallMenu,
+}: {
+  blocks: PlacedBlock[];
+  seeThrough: boolean;
+  geometry: Map<number, WallGeometry>;
+  selectedWallId: number | null;
+  onHover: (b: PlacedBlock | null) => void;
+  onSelectWall: (id: number) => void;
+  onWallMenu: (id: number, clientX: number, clientY: number) => void;
+}) {
+  const ref = useRef<THREE.InstancedMesh>(null);
+
+  useLayoutEffect(() => {
+    const mesh = ref.current;
+    if (!mesh) return;
+    const m = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const scale = new THREE.Vector3();
+    const color = new THREE.Color();
+    blocks.forEach((b, i) => {
+      const g = geometry.get(b.wallId)!;
+      const p = wallPoint(g, b.x + b.length / 2, b.y + b.height / 2);
+      pos.set(p.x, p.y, p.z);
+      q.setFromAxisAngle(yAxis, wallRotY(g));
+      scale.set(Math.max(b.length - GAP, 1) * MM, Math.max(b.height - GAP, 1) * MM, b.thickness * MM);
+      m.compose(pos, q, scale);
+      mesh.setMatrixAt(i, m);
+      color.set(b.material === 'u' ? U_COLOR : KIND_COLORS[b.kind]);
+      if (b.material === 'u' && b.kind !== 'whole') color.multiplyScalar(0.85);
+      if (b.wallId === selectedWallId) color.lerp(SELECT_TINT, 0.4);
+      mesh.setColorAt(i, color);
+    });
+    mesh.count = blocks.length;
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.computeBoundingSphere();
+  }, [blocks, geometry, selectedWallId]);
+
+  if (!blocks.length) return null;
+
+  return (
+    <instancedMesh
+      key={blocks.length}
+      ref={ref}
+      args={[undefined, undefined, blocks.length]}
+      onPointerMove={(e: ThreeEvent<PointerEvent>) => {
+        e.stopPropagation();
+        if (e.instanceId != null) onHover(blocks[e.instanceId] ?? null);
+      }}
+      onPointerOut={() => onHover(null)}
+      onClick={(e: ThreeEvent<MouseEvent>) => {
+        if (e.delta > 4 || e.instanceId == null) return;
+        e.stopPropagation();
+        const b = blocks[e.instanceId];
+        if (b) onSelectWall(b.wallId);
+      }}
+      onContextMenu={(e: ThreeEvent<MouseEvent>) => {
+        // ПКМ с перетаскиванием — это сдвиг камеры, меню не открываем
+        if (e.delta > 4 || e.instanceId == null) return;
+        e.stopPropagation();
+        e.nativeEvent.preventDefault();
+        const b = blocks[e.instanceId];
+        if (b) onWallMenu(b.wallId, e.nativeEvent.clientX, e.nativeEvent.clientY);
+      }}
+    >
+      <boxGeometry args={[1, 1, 1]} />
+      <meshStandardMaterial
+        key={seeThrough ? 'see-through' : 'solid'}
+        roughness={0.9}
+        metalness={0}
+        transparent={seeThrough}
+        opacity={seeThrough ? 0.3 : 1}
+        depthWrite={!seeThrough}
+      />
+    </instancedMesh>
+  );
+}
+
+function Highlight({ b, g }: { b: PlacedBlock; g: WallGeometry }) {
+  const p = wallPoint(g, b.x + b.length / 2, b.y + b.height / 2);
+  return (
+    <mesh
+      position={[p.x, p.y, p.z]}
+      rotation={[0, wallRotY(g), 0]}
+      scale={[(b.length + 4) * MM, (b.height + 4) * MM, (b.thickness + 4) * MM]}
+      raycast={() => null}
+    >
+      <boxGeometry args={[1, 1, 1]} />
+      <meshBasicMaterial color={ACCENT} transparent opacity={0.25} depthWrite={false} />
+      <Edges color={ACCENT} />
+    </mesh>
+  );
+}
+
+function FitCamera({ bounds, token }: { bounds: Bounds; token: number }) {
+  const camera = useThree((s) => s.camera);
+  const controls = useThree((s) => s.controls) as unknown as { target: THREE.Vector3; update(): void } | null;
+  const latest = useRef(bounds);
+  latest.current = bounds;
+
+  useEffect(() => {
+    const { cx, cz, size, h } = latest.current;
+    const dist = Math.max(size, h * 1.6, 3) * 1.3;
+    camera.position.set(cx - dist * 0.45, h / 2 + dist * 0.65, cz + dist * 0.85);
+    if (controls) {
+      controls.target.set(cx, h / 2, cz);
+      controls.update();
+    } else {
+      camera.lookAt(cx, h / 2, cz);
+    }
+  }, [token, controls, camera]);
+
+  return null;
+}

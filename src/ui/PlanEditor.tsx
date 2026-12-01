@@ -1,0 +1,763 @@
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import type { FoundationResult } from '../core/foundation';
+import type { Room } from '../core/rooms';
+import { axisLength, dist, orientation, samePoint, wallCorners, type WallGeometry } from '../core/geometry';
+import type { Opening, OpeningKind, Point, SlabArea, Wall, WallRole } from '../core/types';
+
+export type Tool = 'select' | 'wall' | 'window' | 'door' | 'slab';
+export type Selection = { kind: 'wall' | 'opening' | 'slab'; id: number } | null;
+
+interface Props {
+  walls: Wall[];
+  openings: Opening[];
+  geometry: Map<number, WallGeometry>;
+  foundation: FoundationResult | null;
+  roles: Map<number, WallRole>;
+  rooms: Room[];
+  selection: Selection;
+  tool: Tool;
+  newWallThickness: number;
+  /** Размер проёма для инструмента «Окно»/«Дверь» */
+  placeWidth: number;
+  fitToken: number;
+  onAddWall: (a: Point, b: Point) => void;
+  onAddOpening: (wallId: number, offset: number) => void;
+  /** Дополнительные участки плиты */
+  slabs: SlabArea[];
+  onAddSlab: (r: Omit<SlabArea, 'id'>) => void;
+  onSelect: (sel: Selection) => void;
+  onMenu: (sel: NonNullable<Selection>, clientX: number, clientY: number) => void;
+}
+
+interface View {
+  /** пикселей на мм */
+  scale: number;
+  ox: number;
+  oy: number;
+}
+
+type SnapKind = 'endpoint' | 'axis' | 'align' | 'grid';
+interface Snap {
+  pt: Point;
+  kind: SnapKind;
+}
+
+const STEPS = [10, 50, 100, 250, 500, 1000, 5000, 10000];
+const niceStep = (minWorld: number) => STEPS.find((s) => s >= minWorld) ?? 50000;
+const SNAP_PX = 12;
+
+function hitTarget(target: EventTarget | null): NonNullable<Selection> | null {
+  const el = target as Element | null;
+  const op = el?.closest('[data-opening]');
+  if (op) return { kind: 'opening', id: Number(op.getAttribute('data-opening')) };
+  const w = el?.closest('[data-wall]');
+  if (w) return { kind: 'wall', id: Number(w.getAttribute('data-wall')) };
+  const sl = el?.closest('[data-slab]');
+  if (sl) return { kind: 'slab', id: Number(sl.getAttribute('data-slab')) };
+  return null;
+}
+
+export function PlanEditor(props: Props) {
+  const { walls, openings, geometry, selection, tool, newWallThickness, placeWidth } = props;
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  const [view, setView] = useState<View>({ scale: 0.05, ox: 100, oy: 100 });
+  const [chain, setChain] = useState<{ start: Point; first: Point } | null>(null);
+  const [snap, setSnap] = useState<Snap | null>(null);
+  const [place, setPlace] = useState<{ wallId: number; offset: number } | null>(null);
+  /** Инструмент «Плита»: первый угол и текущая точка */
+  const [slabStart, setSlabStart] = useState<Point | null>(null);
+  const [slabCursor, setSlabCursor] = useState<Point | null>(null);
+  const [typed, setTyped] = useState('');
+  const [panning, setPanning] = useState(false);
+  const panRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const el = wrapRef.current!;
+    const ro = new ResizeObserver(([e]) => setSize({ w: e.contentRect.width, h: e.contentRect.height }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Вписать план в окно: при первом появлении размеров и по кнопке.
+  const ready = size.w > 0 && size.h > 0;
+  useEffect(() => {
+    if (!ready) return;
+    const pts = walls.flatMap((w) => [w.a, w.b]);
+    if (!pts.length) {
+      setView({ scale: 0.05, ox: size.w / 2, oy: size.h / 2 });
+      return;
+    }
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const [minX, maxX, minY, maxY] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const pad = 2000;
+    const scale = Math.min(size.w / (maxX - minX + 2 * pad), size.h / (maxY - minY + 2 * pad));
+    setView({ scale, ox: size.w / 2 - ((minX + maxX) / 2) * scale, oy: size.h / 2 - ((minY + maxY) / 2) * scale });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.fitToken, ready]);
+
+  // Колесо — масштаб относительно курсора (нужен non-passive слушатель).
+  useEffect(() => {
+    const el = wrapRef.current!;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      const mx = e.clientX - r.left;
+      const my = e.clientY - r.top;
+      const f = Math.exp(-e.deltaY * 0.0015);
+      setView((v) => {
+        const scale = Math.min(Math.max(v.scale * f, 0.002), 2);
+        const k = scale / v.scale;
+        return { scale, ox: mx - (mx - v.ox) * k, oy: my - (my - v.oy) * k };
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
+  useEffect(() => {
+    setChain(null);
+    setTyped('');
+    setSnap(null);
+    setPlace(null);
+    setSlabStart(null);
+    setSlabCursor(null);
+  }, [tool]);
+
+  const S = (p: Point) => ({ x: p.x * view.scale + view.ox, y: p.y * view.scale + view.oy });
+  const toWorld = (e: { clientX: number; clientY: number }): Point => {
+    const r = wrapRef.current!.getBoundingClientRect();
+    return { x: (e.clientX - r.left - view.ox) / view.scale, y: (e.clientY - r.top - view.oy) / view.scale };
+  };
+
+  const currentDir = (): Point => {
+    if (!chain || !snap) return { x: 1, y: 0 };
+    const dx = snap.pt.x - chain.start.x;
+    const dy = snap.pt.y - chain.start.y;
+    if (Math.abs(dx) >= Math.abs(dy)) return { x: dx < 0 ? -1 : 1, y: 0 };
+    return { x: 0, y: dy < 0 ? -1 : 1 };
+  };
+
+  const typedLength = parseFloat(typed);
+  const previewEnd: Point | null = chain
+    ? typed && typedLength > 0
+      ? (() => {
+          const d = currentDir();
+          return { x: chain.start.x + d.x * typedLength, y: chain.start.y + d.y * typedLength };
+        })()
+      : (snap?.pt ?? null)
+    : null;
+
+  function commit(b: Point) {
+    if (!chain || samePoint(b, chain.start)) return;
+    props.onAddWall(chain.start, b);
+    setTyped('');
+    if (samePoint(b, chain.first)) setChain(null);
+    else setChain({ start: b, first: chain.first });
+  }
+
+  function endChain() {
+    setChain(null);
+    setTyped('');
+  }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && ['INPUT', 'SELECT', 'TEXTAREA'].includes(t.tagName)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (tool === 'slab' && slabStart && e.key === 'Escape') {
+        setSlabStart(null);
+        e.preventDefault();
+        return;
+      }
+
+      if (tool === 'wall' && chain) {
+        if (/^[0-9]$/.test(e.key) || e.key === '.' || e.key === ',') {
+          setTyped((s) => s + (e.key === ',' ? '.' : e.key));
+          e.preventDefault();
+          return;
+        }
+        if (e.key === 'Backspace') {
+          setTyped((s) => s.slice(0, -1));
+          e.preventDefault();
+          return;
+        }
+        if (e.key === 'Enter') {
+          if (previewEnd) commit(previewEnd);
+          e.preventDefault();
+          return;
+        }
+        if (e.key === 'Escape') {
+          if (typed) setTyped('');
+          else endChain();
+          e.preventDefault();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  function onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    const hit = hitTarget(e.target);
+    const startPan = e.button === 1 || (e.button === 0 && tool === 'select' && !hit);
+    if (startPan) {
+      if (e.button === 0) props.onSelect(null);
+      panRef.current = { x: e.clientX, y: e.clientY };
+      setPanning(true);
+      wrapRef.current!.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      return;
+    }
+    if (e.button !== 0) return;
+
+    if (tool === 'select') {
+      props.onSelect(hit);
+      return;
+    }
+    if (tool === 'window' || tool === 'door') {
+      const p = findPlacement(toWorld(e), walls, placeWidth, view.scale);
+      if (p) props.onAddOpening(p.wallId, p.offset);
+      return;
+    }
+    if (tool === 'slab') {
+      const pt = slabSnap(toWorld(e));
+      if (!slabStart) {
+        setSlabStart(pt);
+      } else {
+        if (Math.abs(pt.x - slabStart.x) >= 100 && Math.abs(pt.y - slabStart.y) >= 100) {
+          props.onAddSlab({ x0: slabStart.x, y0: slabStart.y, x1: pt.x, y1: pt.y });
+        }
+        setSlabStart(null);
+      }
+      return;
+    }
+    const s = computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale);
+    setSnap(s);
+    if (!chain) {
+      setChain({ start: s.pt, first: s.pt });
+      setTyped('');
+    } else {
+      commit(s.pt);
+    }
+  }
+
+  function onPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    if (panRef.current) {
+      const dx = e.clientX - panRef.current.x;
+      const dy = e.clientY - panRef.current.y;
+      panRef.current = { x: e.clientX, y: e.clientY };
+      setView((v) => ({ ...v, ox: v.ox + dx, oy: v.oy + dy }));
+      return;
+    }
+    if (tool === 'wall') setSnap(computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale));
+    if (tool === 'window' || tool === 'door') setPlace(findPlacement(toWorld(e), walls, placeWidth, view.scale));
+    if (tool === 'slab') setSlabCursor(slabSnap(toWorld(e)));
+  }
+
+  /** Прилипание угла плиты: по x и y отдельно к краям плиты/концам стен, иначе — к сетке. */
+  function slabSnap(raw: Point): Point {
+    const tol = SNAP_PX / view.scale;
+    const step = niceStep(8 / view.scale);
+    const pts: Point[] = [
+      ...walls.flatMap((w) => [w.a, w.b]),
+      ...(props.foundation?.outline.flat() ?? []),
+      ...props.slabs.flatMap((r) => [
+        { x: r.x0, y: r.y0 },
+        { x: r.x1, y: r.y1 },
+      ]),
+    ];
+    const pick = (v: number, cands: number[]) => {
+      let best = Math.round(v / step) * step;
+      let d = tol;
+      for (const c of cands) {
+        if (Math.abs(c - v) < d) {
+          d = Math.abs(c - v);
+          best = c;
+        }
+      }
+      return best;
+    };
+    return { x: pick(raw.x, pts.map((p) => p.x)), y: pick(raw.y, pts.map((p) => p.y)) };
+  }
+
+  function onPointerUp() {
+    panRef.current = null;
+    setPanning(false);
+  }
+
+  const cursor = panning ? 'grabbing' : tool === 'select' ? 'default' : 'crosshair';
+  const wallById = new Map(walls.map((w) => [w.id, w]));
+  const selOpening = selection?.kind === 'opening' ? openings.find((o) => o.id === selection.id) : undefined;
+  const placeKind: OpeningKind = tool === 'door' ? 'door' : 'window';
+  const ghost: Opening | null =
+    place && (tool === 'window' || tool === 'door')
+      ? { id: -1, wallId: place.wallId, kind: placeKind, offset: place.offset, width: placeWidth, height: 0, sill: 0 }
+      : null;
+
+  return (
+    <div
+      ref={wrapRef}
+      className="plan"
+      style={{ cursor }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      onPointerLeave={() => setPlace(null)}
+      onDoubleClick={endChain}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        if (chain) {
+          endChain();
+          return;
+        }
+        if (slabStart) {
+          setSlabStart(null);
+          return;
+        }
+        const hit = hitTarget(e.target);
+        if (hit) props.onMenu(hit, e.clientX, e.clientY);
+      }}
+    >
+      <svg width="100%" height="100%">
+        {ready && <Grid view={view} w={size.w} h={size.h} />}
+
+        {props.foundation && (
+          <g className="slab">
+            {props.foundation.slab.map((r, i) => {
+              const a = S({ x: r.x0, y: r.y0 });
+              const b = S({ x: r.x1, y: r.y1 });
+              return <rect key={i} x={a.x} y={a.y} width={b.x - a.x} height={b.y - a.y} />;
+            })}
+            <path
+              className="slab-outline"
+              d={props.foundation.outline
+                .map(([p, q]) => {
+                  const a = S(p);
+                  const b = S(q);
+                  return `M${a.x},${a.y}L${b.x},${b.y}`;
+                })
+                .join('')}
+            />
+          </g>
+        )}
+
+        {props.rooms.map((room) => (
+          <g key={`room${room.id}`} className="room">
+            {room.rects.map((r, i) => {
+              const a = S({ x: r.x0, y: r.y0 });
+              const b = S({ x: r.x1, y: r.y1 });
+              return <rect key={i} x={a.x} y={a.y} width={b.x - a.x} height={b.y - a.y} />;
+            })}
+          </g>
+        ))}
+
+        {props.slabs.map((r) => {
+          const a = S({ x: Math.min(r.x0, r.x1), y: Math.min(r.y0, r.y1) });
+          const b = S({ x: Math.max(r.x0, r.x1), y: Math.max(r.y0, r.y1) });
+          const sel = selection?.kind === 'slab' && selection.id === r.id;
+          return (
+            <rect
+              key={`sl${r.id}`}
+              data-slab={r.id}
+              x={a.x}
+              y={a.y}
+              width={b.x - a.x}
+              height={b.y - a.y}
+              className={`extra-slab${sel ? ' selected' : ''}`}
+            />
+          );
+        })}
+
+        {tool === 'slab' && slabStart && slabCursor && (
+          <SlabPreview a={slabStart} b={slabCursor} S={S} />
+        )}
+        {tool === 'slab' && slabCursor && !slabStart && (
+          <circle cx={S(slabCursor).x} cy={S(slabCursor).y} r={3} className="snap snap-dot" />
+        )}
+
+        {walls.map((w) => {
+          const g = geometry.get(w.id);
+          if (!g) return null;
+          const pts = wallCorners(g)
+            .map(S)
+            .map((p) => `${p.x},${p.y}`)
+            .join(' ');
+          const sel = selection?.kind === 'wall' && selection.id === w.id;
+          const role = props.roles.get(w.id) ?? 'exterior';
+          return (
+            <polygon key={w.id} data-wall={w.id} points={pts} className={`wall ${role}${sel ? ' selected' : ''}`} />
+          );
+        })}
+
+        {walls.map((w) => {
+          const a = S(w.a);
+          const b = S(w.b);
+          return <line key={`ax${w.id}`} x1={a.x} y1={a.y} x2={b.x} y2={b.y} className="wall-axis" />;
+        })}
+
+        {openings.map((op) => {
+          const w = wallById.get(op.wallId);
+          if (!w) return null;
+          const sel = selection?.kind === 'opening' && selection.id === op.id;
+          return <OpeningSymbol key={`op${op.id}`} op={op} wall={w} S={S} scale={view.scale} selected={sel} />;
+        })}
+
+        {walls.map((w) => (
+          <Dimension
+            key={`dim${w.id}`}
+            a={S(w.a)}
+            b={S(w.b)}
+            offset={(w.block.thickness / 2) * view.scale + 12}
+            text={String(Math.round(dist(w.a, w.b)))}
+            muted={selection != null && !(selection.kind === 'wall' && selection.id === w.id)}
+          />
+        ))}
+
+        {selOpening && wallById.get(selOpening.wallId) && (
+          <OpeningDims op={selOpening} wall={wallById.get(selOpening.wallId)!} S={S} scale={view.scale} />
+        )}
+        {ghost && wallById.get(ghost.wallId) && (
+          <>
+            <OpeningSymbol op={ghost} wall={wallById.get(ghost.wallId)!} S={S} scale={view.scale} selected ghost />
+            <OpeningDims op={ghost} wall={wallById.get(ghost.wallId)!} S={S} scale={view.scale} />
+          </>
+        )}
+
+        {chain && previewEnd && !samePoint(chain.start, previewEnd) && (
+          <Preview
+            a={chain.start}
+            b={previewEnd}
+            thickness={newWallThickness}
+            S={S}
+            scale={view.scale}
+            text={typed ? `${typed}▌` : String(Math.round(dist(chain.start, previewEnd)))}
+          />
+        )}
+
+        {props.rooms.map((room) => {
+          const p = S(room.label);
+          return (
+            <text key={`rl${room.id}`} x={p.x} y={p.y} className="room-label">
+              {room.areaM2.toLocaleString('ru-RU', { maximumFractionDigits: 1, minimumFractionDigits: 1 })} м²
+            </text>
+          );
+        })}
+
+        {chain && <circle cx={S(chain.start).x} cy={S(chain.start).y} r={4} className="chain-start" />}
+        {tool === 'wall' && snap && !typed && <SnapMarker p={S(snap.pt)} kind={snap.kind} />}
+      </svg>
+
+      {props.rooms.length > 0 && (
+        <div className="plan-total">
+          Площадь комнат:{' '}
+          <b>
+            {props.rooms
+              .reduce((a, r) => a + r.areaM2, 0)
+              .toLocaleString('ru-RU', { maximumFractionDigits: 1, minimumFractionDigits: 1 })}{' '}
+            м²
+          </b>{' '}
+          · {props.rooms.length} пом.
+        </div>
+      )}
+      <div className="plan-hint">{hint(tool, !!chain)}</div>
+    </div>
+  );
+}
+
+function SlabPreview({ a, b, S }: { a: Point; b: Point; S: (p: Point) => Point }) {
+  const p0 = S({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y) });
+  const p1 = S({ x: Math.max(a.x, b.x), y: Math.max(a.y, b.y) });
+  const w = Math.abs(b.x - a.x);
+  const d = Math.abs(b.y - a.y);
+  return (
+    <g>
+      <rect x={p0.x} y={p0.y} width={p1.x - p0.x} height={p1.y - p0.y} className="extra-slab preview" />
+      <text x={(p0.x + p1.x) / 2} y={p0.y - 8} className="dim accent">
+        {Math.round(w)}
+      </text>
+      <text
+        x={p1.x + 8}
+        y={(p0.y + p1.y) / 2}
+        className="dim accent"
+        transform={`rotate(90 ${p1.x + 8} ${(p0.y + p1.y) / 2})`}
+      >
+        {Math.round(d)}
+      </text>
+    </g>
+  );
+}
+
+function hint(tool: Tool, drawing: boolean) {
+  if (tool === 'slab') {
+    return 'Клик — первый угол плиты, второй клик — противоположный угол · прилипает к краю плиты и стенам · Esc / ПКМ — отмена';
+  }
+  if (tool === 'wall') {
+    return drawing
+      ? 'Клик — следующая точка · цифры + Enter — точная длина · Esc / ПКМ / двойной клик — закончить'
+      : 'Клик — начать стену (по оси) · ПКМ по стене/проёму — параметры · колесо — масштаб · средняя кнопка — сдвиг';
+  }
+  if (tool === 'window' || tool === 'door') {
+    return 'Наведите на стену и кликните — проём встанет по центру курсора · ПКМ по проёму — параметры';
+  }
+  return 'ПКМ по стене/проёму — параметры и удаление · клик — выбрать · Delete — удалить · перетаскивание — сдвиг вида';
+}
+
+function wallDir(w: Wall) {
+  const len = axisLength(w);
+  return { len, dir: { x: (w.b.x - w.a.x) / len, y: (w.b.y - w.a.y) / len } };
+}
+
+function findPlacement(raw: Point, walls: Wall[], width: number, scale: number) {
+  const step = Math.max(10, niceStep(6 / scale));
+  let best: { wallId: number; offset: number } | null = null;
+  let bestD = Infinity;
+  for (const w of walls) {
+    const { len, dir } = wallDir(w);
+    if (len < 1) continue;
+    const rx = raw.x - w.a.x;
+    const ry = raw.y - w.a.y;
+    const t = rx * dir.x + ry * dir.y;
+    const d = Math.abs(rx * dir.y - ry * dir.x);
+    if (t < 0 || t > len || d > w.block.thickness / 2 + 10 / scale || d >= bestD) continue;
+    bestD = d;
+    const offset = Math.round((t - width / 2) / step) * step;
+    best = { wallId: w.id, offset: Math.min(Math.max(offset, 0), Math.max(0, len - width)) };
+  }
+  return best;
+}
+
+function OpeningSymbol(props: {
+  op: Opening;
+  wall: Wall;
+  S: (p: Point) => Point;
+  scale: number;
+  selected: boolean;
+  ghost?: boolean;
+}) {
+  const { op, wall, S, selected, ghost } = props;
+  const { dir } = wallDir(wall);
+  const n = { x: -dir.y, y: dir.x };
+  const h = wall.block.thickness / 2;
+  const at = (along: number, across: number) =>
+    S({ x: wall.a.x + dir.x * along + n.x * across, y: wall.a.y + dir.y * along + n.y * across });
+  const x0 = op.offset;
+  const x1 = op.offset + op.width;
+  const poly = [at(x0, h + 1), at(x1, h + 1), at(x1, -h - 1), at(x0, -h - 1)].map((p) => `${p.x},${p.y}`).join(' ');
+  const cls = `opening ${op.kind}${selected ? ' selected' : ''}${ghost ? ' ghost' : ''}`;
+
+  if (op.kind === 'window') {
+    const g1a = at(x0, h / 4);
+    const g1b = at(x1, h / 4);
+    const g2a = at(x0, -h / 4);
+    const g2b = at(x1, -h / 4);
+    return (
+      <g data-opening={ghost ? undefined : op.id} className={cls}>
+        <polygon points={poly} />
+        <line x1={g1a.x} y1={g1a.y} x2={g1b.x} y2={g1b.y} />
+        <line x1={g2a.x} y1={g2a.y} x2={g2b.x} y2={g2b.y} />
+      </g>
+    );
+  }
+  // дверь: полотно и дуга открывания на сторону +n
+  const hinge = at(x0, h);
+  const leafEnd = at(x0, h + op.width);
+  const arcStart = at(x1, h);
+  const r = op.width * props.scale;
+  return (
+    <g data-opening={ghost ? undefined : op.id} className={cls}>
+      <polygon points={poly} />
+      <line x1={hinge.x} y1={hinge.y} x2={leafEnd.x} y2={leafEnd.y} className="leaf" />
+      <path d={`M${arcStart.x},${arcStart.y} A${r},${r} 0 0 1 ${leafEnd.x},${leafEnd.y}`} className="swing" />
+    </g>
+  );
+}
+
+/** Размеры от проёма до концов стены (по оси) — на внутренней стороне. */
+function OpeningDims({ op, wall, S, scale }: { op: Opening; wall: Wall; S: (p: Point) => Point; scale: number }) {
+  const { len, dir } = wallDir(wall);
+  const p = (t: number) => S({ x: wall.a.x + dir.x * t, y: wall.a.y + dir.y * t });
+  const off = -((wall.block.thickness / 2) * scale + 12);
+  const right = len - op.offset - op.width;
+  return (
+    <g>
+      {op.offset > 1 && <Dimension a={p(0)} b={p(op.offset)} offset={off} text={String(Math.round(op.offset))} muted={false} accent />}
+      <Dimension a={p(op.offset)} b={p(op.offset + op.width)} offset={off} text={String(Math.round(op.width))} muted={false} accent />
+      {right > 1 && <Dimension a={p(op.offset + op.width)} b={p(len)} offset={off} text={String(Math.round(right))} muted={false} accent />}
+    </g>
+  );
+}
+
+function computeSnap(raw: Point, walls: Wall[], start: Point | null, scale: number): Snap {
+  const tol = SNAP_PX / scale;
+  const step = niceStep(8 / scale);
+
+  let best: Point | null = null;
+  let bestD = tol;
+  for (const w of walls) {
+    for (const p of [w.a, w.b]) {
+      // во время рисования — только точки на одной горизонтали/вертикали с началом
+      if (start && Math.abs(p.x - start.x) > 0.5 && Math.abs(p.y - start.y) > 0.5) continue;
+      const d = dist(raw, p);
+      if (d < bestD) {
+        bestD = d;
+        best = p;
+      }
+    }
+  }
+  if (best) return { pt: { ...best }, kind: 'endpoint' };
+
+  if (start) {
+    // Ортогональный режим: двигается одна координата, вторая фиксирована от начала отрезка.
+    const horiz = Math.abs(raw.x - start.x) >= Math.abs(raw.y - start.y);
+    const free = horiz ? raw.x : raw.y;
+    const origin = horiz ? start.x : start.y;
+    const fixed = horiz ? start.y : start.x;
+    let value = origin + Math.round((free - origin) / step) * step;
+    let kind: SnapKind = 'grid';
+    let bestC = tol;
+    const cand = (v: number, k: SnapKind) => {
+      const d = Math.abs(v - free);
+      if (d < bestC) {
+        bestC = d;
+        value = v;
+        kind = k;
+      }
+    };
+    for (const w of walls) {
+      const o = orientation(w);
+      if (horiz && o === 'v' && fixed >= Math.min(w.a.y, w.b.y) && fixed <= Math.max(w.a.y, w.b.y)) cand(w.a.x, 'axis');
+      if (!horiz && o === 'h' && fixed >= Math.min(w.a.x, w.b.x) && fixed <= Math.max(w.a.x, w.b.x)) cand(w.a.y, 'axis');
+    }
+    for (const w of walls) for (const p of [w.a, w.b]) cand(horiz ? p.x : p.y, 'align');
+    return { pt: horiz ? { x: value, y: fixed } : { x: fixed, y: value }, kind };
+  }
+
+  // Начало стены: прилипание к оси существующей стены (для Т-примыкания).
+  let axisPt: Point | null = null;
+  let axisD = tol;
+  for (const w of walls) {
+    const o = orientation(w);
+    if (o === 'h') {
+      const x = Math.min(Math.max(Math.round(raw.x / step) * step, Math.min(w.a.x, w.b.x)), Math.max(w.a.x, w.b.x));
+      const d = Math.abs(raw.y - w.a.y) + Math.max(0, Math.abs(raw.x - x) - step);
+      if (Math.abs(raw.y - w.a.y) < axisD && d < tol * 2) {
+        axisD = Math.abs(raw.y - w.a.y);
+        axisPt = { x, y: w.a.y };
+      }
+    } else if (o === 'v') {
+      const y = Math.min(Math.max(Math.round(raw.y / step) * step, Math.min(w.a.y, w.b.y)), Math.max(w.a.y, w.b.y));
+      const d = Math.abs(raw.x - w.a.x) + Math.max(0, Math.abs(raw.y - y) - step);
+      if (Math.abs(raw.x - w.a.x) < axisD && d < tol * 2) {
+        axisD = Math.abs(raw.x - w.a.x);
+        axisPt = { x: w.a.x, y };
+      }
+    }
+  }
+  if (axisPt) return { pt: axisPt, kind: 'axis' };
+  return { pt: { x: Math.round(raw.x / step) * step, y: Math.round(raw.y / step) * step }, kind: 'grid' };
+}
+
+function Grid({ view, w, h }: { view: View; w: number; h: number }) {
+  const minor = niceStep(12 / view.scale);
+  const major = minor * 10;
+  const x0 = -view.ox / view.scale;
+  const x1 = (w - view.ox) / view.scale;
+  const y0 = -view.oy / view.scale;
+  const y1 = (h - view.oy) / view.scale;
+
+  const lines = (step: number) => {
+    let d = '';
+    for (let x = Math.floor(x0 / step) * step; x <= x1; x += step) {
+      const sx = x * view.scale + view.ox;
+      d += `M${sx},0V${h}`;
+    }
+    for (let y = Math.floor(y0 / step) * step; y <= y1; y += step) {
+      const sy = y * view.scale + view.oy;
+      d += `M0,${sy}H${w}`;
+    }
+    return d;
+  };
+
+  return (
+    <g>
+      <path d={lines(minor)} className="grid-minor" />
+      <path d={lines(major)} className="grid-major" />
+    </g>
+  );
+}
+
+function Dimension(props: { a: Point; b: Point; offset: number; text: string; muted: boolean; accent?: boolean }) {
+  const { a, b, offset, text, muted, accent } = props;
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  if (len < 24) return null;
+  const dx = (b.x - a.x) / len;
+  const dy = (b.y - a.y) / len;
+  const n = { x: -dy, y: dx };
+  const mx = (a.x + b.x) / 2 + n.x * offset;
+  const my = (a.y + b.y) / 2 + n.y * offset;
+  let angle = (Math.atan2(dy, dx) * 180) / Math.PI;
+  if (angle > 90) angle -= 180;
+  if (angle <= -90) angle += 180;
+  const cls = `dim${muted ? ' muted' : ''}${accent ? ' accent' : ''}`;
+  if (!accent) {
+    return (
+      <text x={mx} y={my} transform={`rotate(${angle} ${mx} ${my})`} className={cls}>
+        {text}
+      </text>
+    );
+  }
+  // размерная линия с засечками
+  const off = (p: Point, k: number) => ({ x: p.x + n.x * k, y: p.y + n.y * k });
+  const la = off(a, offset * 0.55);
+  const lb = off(b, offset * 0.55);
+  return (
+    <g>
+      <line x1={la.x} y1={la.y} x2={lb.x} y2={lb.y} className="dim-line" />
+      <line x1={la.x - n.x * 4} y1={la.y - n.y * 4} x2={la.x + n.x * 4} y2={la.y + n.y * 4} className="dim-line" />
+      <line x1={lb.x - n.x * 4} y1={lb.y - n.y * 4} x2={lb.x + n.x * 4} y2={lb.y + n.y * 4} className="dim-line" />
+      <text x={mx} y={my} transform={`rotate(${angle} ${mx} ${my})`} className={cls}>
+        {text}
+      </text>
+    </g>
+  );
+}
+
+function Preview(props: {
+  a: Point;
+  b: Point;
+  thickness: number;
+  S: (p: Point) => Point;
+  scale: number;
+  text: string;
+}) {
+  const { a, b, thickness, S, scale, text } = props;
+  const len = dist(a, b);
+  const dir = { x: (b.x - a.x) / len, y: (b.y - a.y) / len };
+  const corners = wallCorners({ origin: a, dir, length: len, thickness })
+    .map(S)
+    .map((p) => `${p.x},${p.y}`)
+    .join(' ');
+  const sa = S(a);
+  const sb = S(b);
+  return (
+    <g>
+      <polygon points={corners} className="wall-preview" />
+      <line x1={sa.x} y1={sa.y} x2={sb.x} y2={sb.y} className="wall-axis preview" />
+      <Dimension a={sa} b={sb} offset={(thickness / 2) * scale + 14} text={text} muted={false} />
+    </g>
+  );
+}
+
+function SnapMarker({ p, kind }: { p: Point; kind: SnapKind }) {
+  if (kind === 'endpoint') return <rect x={p.x - 6} y={p.y - 6} width={12} height={12} className="snap snap-strong" />;
+  if (kind === 'axis')
+    return <path d={`M${p.x},${p.y - 7}L${p.x + 7},${p.y}L${p.x},${p.y + 7}L${p.x - 7},${p.y}Z`} className="snap snap-strong" />;
+  if (kind === 'align')
+    return <path d={`M${p.x - 8},${p.y}H${p.x + 8}M${p.x},${p.y - 8}V${p.y + 8}`} className="snap snap-line" />;
+  return <circle cx={p.x} cy={p.y} r={3} className="snap snap-dot" />;
+}
