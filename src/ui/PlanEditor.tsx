@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { FoundationResult } from '../core/foundation';
 import type { Room } from '../core/rooms';
+import { moveWall, shortestWall, stretchWall } from '../core/edit';
 import { axisLength, dist, orientation, samePoint, wallCorners, type WallGeometry } from '../core/geometry';
 import type { Opening, OpeningKind, Point, SlabArea, Wall, WallRole } from '../core/types';
 
@@ -27,6 +28,11 @@ interface Props {
   onAddSlab: (r: Omit<SlabArea, 'id'>) => void;
   onSelect: (sel: Selection) => void;
   onMenu: (sel: NonNullable<Selection>, clientX: number, clientY: number) => void;
+  /** Перетаскивание стен: предпросмотр и итог (в историю — только итог) */
+  onWallsPreview: (walls: Wall[]) => void;
+  onWallsCommit: (walls: Wall[]) => void;
+  onOpeningPreview: (op: Opening) => void;
+  onOpeningCommit: (op: Opening | null) => void;
 }
 
 interface View {
@@ -71,6 +77,23 @@ export function PlanEditor(props: Props) {
   const [typed, setTyped] = useState('');
   const [panning, setPanning] = useState(false);
   const panRef = useRef<{ x: number; y: number } | null>(null);
+  /** Перетаскивание в режиме «Выбор»: стена целиком, конец стены или проём вдоль стены */
+  const dragRef = useRef<{
+    kind: 'move' | 'stretch' | 'opening' | 'corner';
+    id: number;
+    end?: 'a' | 'b';
+    /** Угол: точка, стена выбирается по направлению первого движения */
+    corner?: Point;
+    /** Режим «Стена»: если не потянули — это обычный клик (начать стену) */
+    clickPoint?: Point;
+    start: Point;
+    walls: Wall[];
+    opening?: Opening;
+    moved: boolean;
+    lastWalls?: Wall[];
+    lastOpening?: Opening;
+  } | null>(null);
+  const [dragging, setDragging] = useState(false);
 
   useEffect(() => {
     const el = wrapRef.current!;
@@ -202,6 +225,44 @@ export function PlanEditor(props: Props) {
   });
 
   function onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    const canEdit = e.button === 0 && (tool === 'select' || (tool === 'wall' && !chain));
+    if (canEdit) {
+      const world = toWorld(e);
+      const base = { start: world, walls, moved: false, clickPoint: tool === 'wall' ? world : undefined };
+      const capture = () => {
+        wrapRef.current!.setPointerCapture(e.pointerId);
+        e.preventDefault();
+      };
+      // 1) ручка на конце выбранной стены
+      const handle = (e.target as Element).closest('[data-handle]');
+      if (handle) {
+        const [id, end] = handle.getAttribute('data-handle')!.split(':');
+        dragRef.current = { ...base, kind: 'stretch', id: Number(id), end: end as 'a' | 'b' };
+        capture();
+        return;
+      }
+      // 2) рядом с концом/углом стены
+      const tol = SNAP_PX / view.scale;
+      const corner = walls.flatMap((w) => [w.a, w.b]).find((p) => dist(p, world) < tol);
+      if (corner) {
+        dragRef.current = { ...base, kind: 'corner', id: -1, corner };
+        capture();
+        return;
+      }
+      // 3) проём или стена
+      const h = hitTarget(e.target);
+      if (h?.kind === 'wall' || h?.kind === 'opening') {
+        if (tool === 'select') props.onSelect(h);
+        dragRef.current = {
+          ...base,
+          kind: h.kind === 'wall' ? 'move' : 'opening',
+          id: h.id,
+          opening: h.kind === 'opening' ? openings.find((o) => o.id === h.id) : undefined,
+        };
+        capture();
+        return;
+      }
+    }
     const hit = hitTarget(e.target);
     const startPan = e.button === 1 || (e.button === 0 && tool === 'select' && !hit);
     if (startPan) {
@@ -246,6 +307,31 @@ export function PlanEditor(props: Props) {
   }
 
   function onPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    const drag = dragRef.current;
+    if (drag) {
+      const p = toWorld(e);
+      const delta = { x: p.x - drag.start.x, y: p.y - drag.start.y };
+      if (!drag.moved && Math.hypot(delta.x, delta.y) * view.scale < 4) return;
+      if (!drag.moved) {
+        if (drag.kind === 'corner' && drag.corner) {
+          const at = drag.walls.filter((w) => samePoint(w.a, drag.corner!) || samePoint(w.b, drag.corner!));
+          const along = (w: Wall) => {
+            const l = axisLength(w) || 1;
+            return Math.abs(((w.b.x - w.a.x) * delta.x + (w.b.y - w.a.y) * delta.y) / l);
+          };
+          const w = at.sort((x, y) => along(y) - along(x))[0];
+          if (!w) return;
+          drag.kind = 'stretch';
+          drag.id = w.id;
+          drag.end = samePoint(w.a, drag.corner) ? 'a' : 'b';
+          if (tool === 'select') props.onSelect({ kind: 'wall', id: w.id });
+        }
+        drag.moved = true;
+        setDragging(true);
+      }
+      dragStep(drag, delta);
+      return;
+    }
     if (panRef.current) {
       const dx = e.clientX - panRef.current.x;
       const dy = e.clientY - panRef.current.y;
@@ -284,12 +370,76 @@ export function PlanEditor(props: Props) {
     return { x: pick(raw.x, pts.map((p) => p.x)), y: pick(raw.y, pts.map((p) => p.y)) };
   }
 
+  /** Один шаг перетаскивания: считаем новое положение от снимка на момент нажатия. */
+  function dragStep(drag: NonNullable<typeof dragRef.current>, delta: Point) {
+    const w = drag.walls.find((x) => x.id === (drag.kind === 'opening' ? drag.opening?.wallId : drag.id));
+    if (!w) return;
+    const len = axisLength(w) || 1;
+    const dir = { x: (w.b.x - w.a.x) / len, y: (w.b.y - w.a.y) / len };
+    const n = { x: -dir.y, y: dir.x };
+    const dot = (a: Point, b: Point) => a.x * b.x + a.y * b.y;
+    const others = drag.walls.filter((x) => x.id !== w.id).flatMap((x) => [x.a, x.b]);
+
+    if (drag.kind === 'move') {
+      const c0 = dot(w.a, n);
+      const c = snapValue(c0 + dot(delta, n), others.map((q) => dot(q, n)));
+      const next = moveWall(drag.walls, w.id, c - c0);
+      if (shortestWall(next) < 100) return;
+      drag.lastWalls = next;
+      props.onWallsPreview(next);
+    } else if (drag.kind === 'stretch' && drag.end) {
+      const pt = w[drag.end];
+      const t0 = dot(pt, dir);
+      const cands = others.filter((q) => !samePoint(q, pt)).map((q) => dot(q, dir));
+      const t = snapValue(t0 + dot(delta, dir), cands);
+      const next = stretchWall(drag.walls, w.id, drag.end, t - t0);
+      if (shortestWall(next) < 100) return;
+      drag.lastWalls = next;
+      props.onWallsPreview(next);
+    } else if (drag.kind === 'opening' && drag.opening) {
+      const step = Math.max(10, niceStep(6 / view.scale));
+      const raw = drag.opening.offset + dot(delta, dir);
+      const offset = Math.min(Math.max(Math.round(raw / step) * step, 0), Math.max(0, len - drag.opening.width));
+      drag.lastOpening = { ...drag.opening, offset };
+      props.onOpeningPreview(drag.lastOpening);
+    }
+  }
+
+  /** Прилипание значения: к ближайшему кандидату в пределах допуска, иначе — к сетке. */
+  function snapValue(v: number, cands: number[]) {
+    const tol = SNAP_PX / view.scale;
+    const step = niceStep(8 / view.scale);
+    let best = Math.round(v / step) * step;
+    let d = tol;
+    for (const c of cands) {
+      if (Math.abs(c - v) < d) {
+        d = Math.abs(c - v);
+        best = c;
+      }
+    }
+    return best;
+  }
+
   function onPointerUp() {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (drag && !drag.moved && drag.clickPoint && tool === 'wall') {
+      const s = computeSnap(drag.clickPoint, walls, null, view.scale);
+      setSnap(s);
+      setChain({ start: s.pt, first: s.pt });
+      setTyped('');
+    }
+    if (drag?.moved) {
+      setDragging(false);
+      if (drag.kind === 'opening') props.onOpeningCommit(drag.lastOpening ?? null);
+      else if (drag.lastWalls) props.onWallsCommit(drag.lastWalls);
+      else props.onWallsCommit(drag.walls);
+    }
     panRef.current = null;
     setPanning(false);
   }
 
-  const cursor = panning ? 'grabbing' : tool === 'select' ? 'default' : 'crosshair';
+  const cursor = panning || dragging ? 'grabbing' : tool === 'select' ? 'default' : 'crosshair';
   const wallById = new Map(walls.map((w) => [w.id, w]));
   const selOpening = selection?.kind === 'opening' ? openings.find((o) => o.id === selection.id) : undefined;
   const placeKind: OpeningKind = tool === 'door' ? 'door' : 'window';
@@ -301,7 +451,7 @@ export function PlanEditor(props: Props) {
   return (
     <div
       ref={wrapRef}
-      className="plan"
+      className={`plan tool-${tool}`}
       style={{ cursor }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -418,6 +568,29 @@ export function PlanEditor(props: Props) {
           />
         ))}
 
+        {tool === 'select' &&
+          selection?.kind === 'wall' &&
+          wallById.get(selection.id) &&
+          (() => {
+            const w = wallById.get(selection.id)!;
+            const horiz = orientation(w) === 'h';
+            return (['a', 'b'] as const).map((end) => {
+              const p = S(w[end]);
+              return (
+                <rect
+                  key={`h${end}`}
+                  data-handle={`${w.id}:${end}`}
+                  x={p.x - 6}
+                  y={p.y - 6}
+                  width={12}
+                  height={12}
+                  className="handle"
+                  style={{ cursor: horiz ? 'ew-resize' : 'ns-resize' }}
+                />
+              );
+            });
+          })()}
+
         {selOpening && wallById.get(selOpening.wallId) && (
           <OpeningDims op={selOpening} wall={wallById.get(selOpening.wallId)!} S={S} scale={view.scale} />
         )}
@@ -499,12 +672,12 @@ function hint(tool: Tool, drawing: boolean) {
   if (tool === 'wall') {
     return drawing
       ? 'Клик — следующая точка · цифры + Enter — точная длина · Esc / ПКМ / двойной клик — закончить'
-      : 'Клик — начать стену (по оси) · ПКМ по стене/проёму — параметры · колесо — масштаб · средняя кнопка — сдвиг';
+      : 'Клик — начать стену · потянуть стену / угол / окно — правка · ПКМ — параметры · колесо — масштаб · средняя кнопка — сдвиг';
   }
   if (tool === 'window' || tool === 'door') {
     return 'Наведите на стену и кликните — проём встанет по центру курсора · ПКМ по проёму — параметры';
   }
-  return 'ПКМ по стене/проёму — параметры и удаление · клик — выбрать · Delete — удалить · перетаскивание — сдвиг вида';
+  return 'Тяните стену — двигается, за угол или конец — растягивается · окна и двери тянутся вдоль стены · ПКМ — параметры · Delete — удалить';
 }
 
 function wallDir(w: Wall) {

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { cfgKey, readProject, writeProject } from './storage/projects';
 import { DEFAULT_SETTINGS } from './core/catalog';
 import { estimateProject } from './core/estimate';
 import { computeFoundation, DEFAULT_FOUNDATION, type FoundationSettings } from './core/foundation';
@@ -16,6 +17,7 @@ import {
 import { computeMasonryRebar, DEFAULT_MASONRY_REBAR, type MasonryRebarSettings } from './core/masonryRebar';
 import { axisLength } from './core/geometry';
 import { findRooms } from './core/rooms';
+import { keepOpenings } from './core/edit';
 import { alignToRows, clampOpening, type OpeningLimits } from './core/openings';
 import { STANDARD_PRESETS } from './core/presets';
 import type {
@@ -93,9 +95,6 @@ const DEFAULT_CONFIG: Config = {
   ringFormwork: DEFAULT_RING_FORMWORK,
 };
 
-const PROJECT_KEY = 'homebuilder.project.v3';
-const OLD_WALLS_KEY = 'homebuilder.walls.v2';
-
 function sampleProject(block: BlockSize): Project {
   const pts: [number, number, number, number][] = [
     [0, 0, 9000, 0],
@@ -114,34 +113,31 @@ function sampleProject(block: BlockSize): Project {
   return { walls, openings };
 }
 
-function loadProject(): Project {
-  try {
-    const raw = localStorage.getItem(PROJECT_KEY);
-    if (raw) {
-      const p = JSON.parse(raw);
-      return { walls: p.walls ?? [], openings: p.openings ?? [], slabs: p.slabs ?? [] };
-    }
-    const old = localStorage.getItem(OLD_WALLS_KEY);
-    if (old) return { walls: JSON.parse(old), openings: [] };
-  } catch {
-    /* нет доступа к хранилищу */
-  }
-  return sampleProject(DEFAULT_CONFIG.defaultBlock);
+interface AppProps {
+  projectId: string;
+  projectName: string;
+  /** Меню проектов (вверху левой колонки) */
+  projectMenu: ReactNode;
+  /** Вызывается после автосохранения */
+  onSaved: () => void;
 }
 
 type ViewMode = 'split' | 'plan' | '3d';
 const nextId = (items: { id: number }[]) => Math.max(0, ...items.map((i) => i.id)) + 1;
 
-export default function App() {
-  const [cfg, setCfg] = usePersistentState<Config>('homebuilder.settings.v2', DEFAULT_CONFIG);
+export default function App({ projectId, projectName, projectMenu, onSaved }: AppProps) {
+  const [cfg, setCfg] = usePersistentState<Config>(cfgKey(projectId), DEFAULT_CONFIG);
   const [customPresets, setCustomPresets] = usePersistentState<{ list: OpeningPreset[] }>('homebuilder.presets', { list: [] });
   const [activePreset, setActivePreset] = usePersistentState<Record<OpeningKind, string>>('homebuilder.activePreset', {
     window: 'w-1200x1500',
     door: 'd-900',
   });
-  const history = useHistory<Project>(loadProject);
+  // нет данных — самый первый запуск: показываем пример
+  const history = useHistory<Project>(() => readProject(projectId) ?? sampleProject(DEFAULT_CONFIG.defaultBlock));
   const project = history.value;
-  const { walls } = project;
+  /** Стены во время перетаскивания на плане (в историю — по отпусканию) */
+  const [wallsDraft, setWallsDraft] = useState<Wall[] | null>(null);
+  const walls = wallsDraft ?? project.walls;
 
   const [selection, setSelection] = useState<Selection>(null);
   const [tool, setTool] = useState<Tool>('wall');
@@ -160,17 +156,25 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Автосохранение проекта (настройки сохраняет usePersistentState)
+  const [loaded] = useState(project);
   useEffect(() => {
-    try {
-      localStorage.setItem(PROJECT_KEY, JSON.stringify(project));
-    } catch {
-      /* ignore */
-    }
-  }, [project]);
+    writeProject(projectId, project);
+    if (project !== loaded) onSaved();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project, projectId]);
+  const [loadedCfg] = useState(cfg);
+  useEffect(() => {
+    if (cfg !== loadedCfg) onSaved();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cfg]);
 
   const openings = useMemo(
-    () => (draft ? project.openings.map((o) => (o.id === draft.id ? draft : o)) : project.openings),
-    [project.openings, draft],
+    () => {
+      const base = wallsDraft ? keepOpenings(project.walls, wallsDraft, project.openings) : project.openings;
+      return draft ? base.map((o) => (o.id === draft.id ? draft : o)) : base;
+    },
+    [project.walls, project.openings, wallsDraft, draft],
   );
 
   const settings: LayoutSettings = {
@@ -387,6 +391,7 @@ export default function App() {
     setPdfBusy(true);
     try {
       await downloadEstimatePdf({
+        projectName,
         height: cfg.height,
         floorOffset: cfg.floorOffset,
         reservePct: cfg.reservePct,
@@ -467,7 +472,7 @@ export default function App() {
       <aside className="sidebar">
         <header>
           <h1>HomeBuilder</h1>
-          <p className="muted">План стен · окна и двери · плита</p>
+          {projectMenu}
         </header>
 
         <Results estimate={estimate} reservePct={cfg.reservePct} roomsArea={roomsArea} roomsCount={rooms.length} />
@@ -680,6 +685,16 @@ export default function App() {
                 onAddOpening={addOpening}
                 slabs={slabs}
                 onAddSlab={addSlab}
+                onWallsPreview={setWallsDraft}
+                onWallsCommit={(ws) => {
+                  setWallsDraft(null);
+                  history.set((p) => ({ ...p, walls: ws, openings: keepOpenings(p.walls, ws, p.openings) }));
+                }}
+                onOpeningPreview={setDraft}
+                onOpeningCommit={(op) => {
+                  setDraft(null);
+                  if (op) updateOpening(op);
+                }}
                 onSelect={select}
                 onMenu={openMenu}
               />

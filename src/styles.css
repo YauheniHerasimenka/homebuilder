@@ -800,3 +800,81 @@ button.primary:disabled {
   font-size: 12px;
   pointer-events: none;
 }
+
+/* ---- проекты */
+.project-menu {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-top: 6px;
+}
+.project-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  font-weight: 600;
+}
+.project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.autosave {
+  font-size: 11px;
+}
+.project-list h2 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.project-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.project-list li button {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  border: 0;
+  border-radius: 6px;
+  text-align: left;
+}
+.project-list li button small {
+  color: inherit;
+  opacity: 0.7;
+}
+.danger-text {
+  color: var(--invalid);
+}
+
+/* ---- правка мышью */
+.plan.tool-select .wall {
+  cursor: move;
+}
+.plan.tool-select .opening {
+  cursor: grab;
+}
+.handle {
+  fill: var(--panel);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.handle:hover {
+  fill: var(--accent);
+}
+
+.plan.tool-wall .wall {
+  cursor: move;
+}
+.plan.tool-wall .opening {
+  cursor: grab;
+}

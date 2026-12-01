@@ -9,6 +9,7 @@ import type { RingCalc, RingSettings } from '../core/ring';
 import type { Room } from '../core/rooms';
 
 export interface EstimateBundle {
+  projectName?: string;
   height: number;
   floorOffset: number;
   reservePct: number;
@@ -247,7 +248,7 @@ export function buildEstimateDoc(b: EstimateBundle): TDocumentDefinitions {
   return {
     pageSize: 'A4',
     pageMargins: [36, 40, 36, 40],
-    info: { title: 'Смета материалов' },
+    info: { title: b.projectName ? `Смета — ${b.projectName}` : 'Смета материалов' },
     defaultStyle: { font: 'Roboto', fontSize: 9 },
     styles: {
       h1: { fontSize: 16, bold: true, margin: [0, 0, 0, 2] },
@@ -263,7 +264,7 @@ export function buildEstimateDoc(b: EstimateBundle): TDocumentDefinitions {
       margin: [0, 10, 0, 0],
     }),
     content: [
-      { text: 'Смета материалов', style: 'h1' },
+      { text: b.projectName ? `Смета материалов — ${b.projectName}` : 'Смета материалов', style: 'h1' },
       {
         text:
           `${date} · стен ${e.walls.length} (${n1(wallsM)} м по осям) · высота кладки ${b.height} мм · ` +
@@ -304,5 +305,6 @@ export async function downloadEstimatePdf(b: EstimateBundle) {
     (fonts as unknown as Record<string, string>);
   (pdfMake as unknown as { vfs: Record<string, string> }).vfs = vfs;
   const date = new Date().toISOString().slice(0, 10);
-  pdfMake.createPdf(buildEstimateDoc(b)).download(`smeta-${date}.pdf`);
+  const name = b.projectName ? `-${b.projectName.replace(/[\\/:*?"<>|]+/g, '_').trim()}` : '';
+  pdfMake.createPdf(buildEstimateDoc(b)).download(`smeta${name}-${date}.pdf`);
 }
