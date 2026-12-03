@@ -5,10 +5,10 @@ import { moveWall, shortestWall, stretchWall } from '../core/edit';
 import { halvesFor, halvesLabel, magnetAxisLength, type MagnetBlock } from '../core/magnet';
 import { halfGridFor, snapToHalves } from '../core/openings';
 import { axisLength, dist, orientation, samePoint, wallCorners, type WallGeometry } from '../core/geometry';
-import type { Opening, OpeningKind, Point, SketchLine, SlabArea, Wall, WallRole } from '../core/types';
+import type { Column, Opening, OpeningKind, Point, SketchLine, SlabArea, Wall, WallRole } from '../core/types';
 
-export type Tool = 'select' | 'wall' | 'window' | 'door' | 'slab' | 'line' | 'ruler' | 'collector';
-export type Selection = { kind: 'wall' | 'opening' | 'slab' | 'line'; id: number } | null;
+export type Tool = 'select' | 'wall' | 'window' | 'door' | 'slab' | 'line' | 'ruler' | 'collector' | 'column';
+export type Selection = { kind: 'wall' | 'opening' | 'slab' | 'line' | 'column'; id: number } | null;
 
 interface Props {
   walls: Wall[];
@@ -35,6 +35,10 @@ interface Props {
   /** Линии-эскиз */
   lines: SketchLine[];
   onAddLine: (a: Point, b: Point) => void;
+  columns: Column[];
+  onAddColumn: (p: Point) => void;
+  /** Перетаскивание колонны: commit=false — предпросмотр */
+  onColumnMove: (id: number, p: Point, commit: boolean) => void;
   /** Трубы тёплого пола (петли змейкой) и коллектор */
   pipes: Point[][][] | null;
   collector: Point | null;
@@ -69,6 +73,8 @@ const SNAP_PX = 12;
 
 function hitTarget(target: EventTarget | null): NonNullable<Selection> | null {
   const el = target as Element | null;
+  const col = el?.closest('[data-column]');
+  if (col) return { kind: 'column', id: Number(col.getAttribute('data-column')) };
   const ln = el?.closest('[data-line]');
   if (ln) return { kind: 'line', id: Number(ln.getAttribute('data-line')) };
   const op = el?.closest('[data-opening]');
@@ -100,7 +106,10 @@ export function PlanEditor(props: Props) {
   const panRef = useRef<{ x: number; y: number } | null>(null);
   /** Перетаскивание в режиме «Выбор»: стена целиком, конец стены или проём вдоль стены */
   const dragRef = useRef<{
-    kind: 'move' | 'stretch' | 'opening' | 'corner';
+    kind: 'move' | 'stretch' | 'opening' | 'corner' | 'column';
+    /** Колонна: центр на момент нажатия и последний предпросмотр */
+    colStart?: Point;
+    colLast?: Point;
     id: number;
     end?: 'a' | 'b';
     /** Угол: точка, стена выбирается по направлению первого движения */
@@ -272,6 +281,17 @@ export function PlanEditor(props: Props) {
         capture();
         return;
       }
+      // 1б) колонна
+      const hc = hitTarget(e.target);
+      if (hc?.kind === 'column') {
+        const c = props.columns.find((x) => x.id === hc.id);
+        if (c) {
+          if (tool === 'select') props.onSelect(hc);
+          dragRef.current = { ...base, kind: 'column', id: c.id, colStart: { x: c.x, y: c.y } };
+          capture();
+          return;
+        }
+      }
       // 2) рядом с концом/углом стены
       const tol = SNAP_PX / view.scale;
       const corner = walls.flatMap((w) => [w.a, w.b]).find((p) => dist(p, world) < tol);
@@ -331,6 +351,10 @@ export function PlanEditor(props: Props) {
       props.onPlaceCollector(auxSnap(toWorld(e), null, true).pt);
       return;
     }
+    if (tool === 'column') {
+      props.onAddColumn(computeSnap(toWorld(e), walls, null, view.scale).pt);
+      return;
+    }
     if (tool === 'ruler' || tool === 'line') {
       const s = auxSnap(toWorld(e), auxAnchor(), e.shiftKey);
       setAux(s);
@@ -388,6 +412,7 @@ export function PlanEditor(props: Props) {
       return;
     }
     if (tool === 'wall') setSnap(computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale, props.magnet));
+    if (tool === 'column') setSnap(computeSnap(toWorld(e), walls, null, view.scale));
     if (tool === 'window' || tool === 'door') setPlace(findPlacement(toWorld(e), walls, placeWidth, view.scale));
     if (tool === 'slab') setSlabCursor(slabSnap(toWorld(e)));
     if (tool === 'ruler' || tool === 'line' || tool === 'collector') setAux(auxSnap(toWorld(e), auxAnchor(), e.shiftKey));
@@ -502,6 +527,13 @@ export function PlanEditor(props: Props) {
 
   /** Один шаг перетаскивания: считаем новое положение от снимка на момент нажатия. */
   function dragStep(drag: NonNullable<typeof dragRef.current>, delta: Point) {
+    if (drag.kind === 'column' && drag.colStart) {
+      const raw = { x: drag.colStart.x + delta.x, y: drag.colStart.y + delta.y };
+      const s = computeSnap(raw, walls, null, view.scale);
+      drag.colLast = s.pt;
+      props.onColumnMove(drag.id, s.pt, false);
+      return;
+    }
     const w = drag.walls.find((x) => x.id === (drag.kind === 'opening' ? drag.opening?.wallId : drag.id));
     if (!w) return;
     const len = axisLength(w) || 1;
@@ -590,7 +622,8 @@ export function PlanEditor(props: Props) {
     }
     if (drag?.moved) {
       setDragging(false);
-      if (drag.kind === 'opening') props.onOpeningCommit(drag.lastOpening ?? null);
+      if (drag.kind === 'column') props.onColumnMove(drag.id, drag.colLast ?? drag.colStart!, true);
+      else if (drag.kind === 'opening') props.onOpeningCommit(drag.lastOpening ?? null);
       else if (drag.lastWalls) props.onWallsCommit(drag.lastWalls);
       else props.onWallsCommit(drag.walls);
     }
@@ -723,6 +756,24 @@ export function PlanEditor(props: Props) {
           const sel = selection?.kind === 'opening' && selection.id === op.id;
           return <OpeningSymbol key={`op${op.id}`} op={op} wall={w} S={S} scale={view.scale} selected={sel} />;
         })}
+
+        {props.columns.map((c) => {
+          const a = S({ x: c.x - c.w / 2, y: c.y - c.d / 2 });
+          const b = S({ x: c.x + c.w / 2, y: c.y + c.d / 2 });
+          const sel = selection?.kind === 'column' && selection.id === c.id;
+          return (
+            <rect
+              key={`col${c.id}`}
+              data-column={c.id}
+              x={a.x}
+              y={a.y}
+              width={Math.max(4, b.x - a.x)}
+              height={Math.max(4, b.y - a.y)}
+              className={`column${sel ? ' selected' : ''}`}
+            />
+          );
+        })}
+        {tool === 'column' && snap && <SnapMarker p={S(snap.pt)} kind={snap.kind} />}
 
         {props.pipes?.map((parts, i) =>
           parts.map((path, k) => (
@@ -986,6 +1037,9 @@ function RulerView({ a, b, S }: { a: Point; b: Point; S: (p: Point) => Point }) 
 }
 
 function hint(tool: Tool, drawing: boolean) {
+  if (tool === 'column') {
+    return 'Клик — поставить колонну (прилипает к углам и осям стен) · в стене блоки под колонну вырезаются · в «Выборе» колонну можно тянуть, ПКМ — размеры';
+  }
   if (tool === 'collector') return 'Клик — поставить коллектор тёплого пола (подводка к петлям считается от него)';
   if (tool === 'ruler') {
     return drawing

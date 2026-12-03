@@ -1044,3 +1044,91 @@ body.resizing * {
 .room-heat .check-row {
   margin-top: 4px;
 }
+
+/* колонны */
+.column {
+  fill: #6f7378;
+  stroke: #3d4044;
+  stroke-width: 1;
+  cursor: move;
+}
+.column:hover {
+  fill: #5d6166;
+}
+.column.selected {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+/* тулбар компактнее — чтобы инструменты влезали в одну строку */
+.toolbar {
+  gap: 6px;
+  padding: 8px 10px;
+}
+.toolbar button {
+  padding-left: 9px;
+  padding-right: 9px;
+}
+
+/* колонна на плане: подсветка при наведении как у стен */
+.column:hover {
+  fill: var(--accent);
+  fill-opacity: 0.55;
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+/* разделы настроек во всплывающем меню у 3D-объекта */
+.context-menu .panel.in-menu {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+.context-menu .panel.in-menu .panel-head h2 {
+  margin: 0 0 10px;
+  padding-right: 28px;
+}
+.context-menu .menu-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+}
+
+/* выбор цвета в меню объекта */
+.color-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+.color-field > span:first-child {
+  flex: 1;
+  color: var(--muted);
+}
+.color-field input[type='color'] {
+  width: 36px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+}
+.color-default {
+  font-size: 11px;
+  color: var(--muted);
+  width: 52px;
+}
+.color-block {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.legend label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}

@@ -1,4 +1,7 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+
+/** Панель показана во всплывающем меню у объекта — всегда развёрнута, без сворачивания */
+export const PanelInMenu = createContext(false);
 
 interface Props {
   /** Ключ для запоминания свёрнутости */
@@ -14,7 +17,23 @@ interface Props {
 
 const storageKey = (id: string) => `homebuilder.collapsed.${id}`;
 
-export function Panel({ id, title, summary, actions, className, children }: Props) {
+export function Panel(props: Props) {
+  return useContext(PanelInMenu) ? <MenuPanel {...props} /> : <SidebarPanel {...props} />;
+}
+
+function MenuPanel({ title, actions, className, children }: Props) {
+  return (
+    <section className={`panel in-menu${className ? ` ${className}` : ''}`}>
+      <div className="panel-head">
+        <h2>{title}</h2>
+        {actions}
+      </div>
+      <div className="panel-body">{children}</div>
+    </section>
+  );
+}
+
+function SidebarPanel({ id, title, summary, actions, className, children }: Props) {
   const [collapsed, setCollapsed] = useState(() => {
     try {
       return localStorage.getItem(storageKey(id)) === '1';

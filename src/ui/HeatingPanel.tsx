@@ -111,6 +111,7 @@ export function HeatingPanel(props: Props) {
             <NumberField label="Запас на петлю" value={s.reserve} onChange={set('reserve')} min={0} max={10000} />
             <NumberField label="Крепёж через" value={s.clipStep} onChange={set('clipStep')} min={100} max={1500} />
           </div>
+          {check('leadsViaDoors', 'Подводки через двери (иначе — напрямую сквозь стены)')}
           {check('showPlan', 'Показать трубы на плане')}
           {check('show3d', 'Показать трубы в 3D (пол станет прозрачным)')}
           <p className="muted small">

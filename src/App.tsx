@@ -7,8 +7,11 @@ import { computeRebar, DEFAULT_REBAR, type RebarSettings } from './core/rebar';
 import { computeRing, DEFAULT_RING, type RingSettings } from './core/ring';
 import { autoFloorOffset, computeScreed, DEFAULT_SCREED, type ScreedSettings } from './core/screed';
 import { ScreedPanel } from './ui/ScreedPanel';
-import { computeHeating, DEFAULT_HEATING, roomContains, type HeatingSettings } from './core/heating';
+import { computeHeating, DEFAULT_HEATING, roomContains, type DoorPass, type HeatingSettings } from './core/heating';
 import { HeatingPanel } from './ui/HeatingPanel';
+import { columnInWall, columnRect, computeColumns, DEFAULT_COLUMNS, type ColumnSettings } from './core/columns';
+import { ColumnPanel } from './ui/ColumnPanel';
+import { ColumnsPanel } from './ui/ColumnsPanel';
 import { computeBaseCourse, DEFAULT_BASE_COURSE, type BaseCourseSettings } from './core/baseCourse';
 import {
   computeFormwork,
@@ -33,6 +36,8 @@ import type {
   OpeningPreset,
   Point,
   Project,
+  Column,
+  SceneColors,
   SketchLine,
   SlabArea,
   Wall,
@@ -51,7 +56,9 @@ import { RingFormworkPanel } from './ui/RingFormworkPanel';
 import { NumberField } from './ui/NumberField';
 import { OpeningPanel } from './ui/OpeningPanel';
 import { SlabPanel } from './ui/SlabPanel';
-import { Panel } from './ui/Panel';
+import { Panel, PanelInMenu } from './ui/Panel';
+import { DEFAULT_COLORS, type Object3D } from './ui/Viewer3D';
+import { ColorField } from './ui/ColorField';
 import { PlanEditor, type Selection, type Tool } from './ui/PlanEditor';
 import { downloadEstimatePdf } from './export/estimatePdf';
 import { Results } from './ui/Results';
@@ -82,6 +89,7 @@ interface Config {
   ringFormwork: RingFormworkSettings;
   screed: ScreedSettings;
   heating: HeatingSettings;
+  columns: ColumnSettings;
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -104,6 +112,7 @@ const DEFAULT_CONFIG: Config = {
   ringFormwork: DEFAULT_RING_FORMWORK,
   screed: DEFAULT_SCREED,
   heating: DEFAULT_HEATING,
+  columns: DEFAULT_COLUMNS,
 };
 
 function sampleProject(block: BlockSize): Project {
@@ -226,12 +235,24 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
     uBlockLength: cfg.uBlockLength,
   };
 
+  /** Колонны (с предпросмотром перетаскивания) */
+  const [columnDraft, setColumnDraft] = useState<{ id: number; p: Point } | null>(null);
+  const columns = useMemo(
+    () =>
+      (project.columns ?? []).map((c) =>
+        columnDraft && columnDraft.id === c.id ? { ...c, x: columnDraft.p.x, y: columnDraft.p.y } : c,
+      ),
+    [project.columns, columnDraft],
+  );
+  const colCfg = useMemo(() => ({ ...DEFAULT_COLUMNS, ...cfg.columns }), [cfg.columns]);
+
   const estimate = useMemo(
     () =>
       estimateProject(
         {
           walls,
           openings,
+          columns,
           height: cfg.height,
           floorOffset: floorOffset,
           doorBottom: screedCfg.enabled && screedCfg.autoLift ? floorOffset : 0,
@@ -240,8 +261,32 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
         settings,
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [walls, openings, cfg],
+    [walls, openings, cfg, columns],
   );
+  const columnsCalc = useMemo(
+    () => computeColumns(columns, walls, estimate.geometry, cfg.height, colCfg, cfg.rebar.stockLength),
+    [columns, walls, estimate.geometry, cfg.height, colCfg, cfg.rebar.stockLength],
+  );
+  function addColumn(pt: Point) {
+    // в стене — по толщине стены, иначе — размер по умолчанию
+    const probe = { id: 0, x: pt.x, y: pt.y, w: 2, d: 2 };
+    const inWall = walls.find((w) => {
+      const g = estimate.geometry.get(w.id);
+      return g && columnInWall(probe, g, 1);
+    });
+    const size = inWall ? inWall.block.thickness : colCfg.defaultSize;
+    const id = nextId(project.columns ?? []);
+    history.set((p) => ({ ...p, columns: [...(p.columns ?? []), { id, x: pt.x, y: pt.y, w: size, d: size, height: null }] }));
+    setSelection({ kind: 'column', id });
+  }
+  function updateColumn(c: Column) {
+    history.set((p) => ({ ...p, columns: (p.columns ?? []).map((x) => (x.id === c.id ? c : x)) }));
+  }
+  function deleteColumn(id: number) {
+    history.set((p) => ({ ...p, columns: (p.columns ?? []).filter((x) => x.id !== id) }));
+    setSelection(null);
+    setMenu(null);
+  }
 
   const roles = useMemo(() => new Map(estimate.walls.map((w) => [w.wallId, w.role])), [estimate.walls]);
   const rooms = useMemo(() => findRooms(walls, estimate.geometry), [walls, estimate.geometry]);
@@ -253,9 +298,28 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
     () => new Set(rooms.filter((r) => (project.noHeating ?? []).some((p) => roomContains(r, p))).map((r) => r.id)),
     [rooms, project.noHeating],
   );
+  /** Дверные проёмы — по ним идут подводки тёплого пола */
+  const doorPasses = useMemo<DoorPass[]>(
+    () =>
+      estimate.openings
+        .filter((o) => o.kind === 'door')
+        .flatMap((o) => {
+          const g = estimate.geometry.get(o.wallId);
+          if (!g) return [];
+          const mid = (o.rect.x0 + o.rect.x1) / 2;
+          const c = { x: g.origin.x + g.dir.x * mid, y: g.origin.y + g.dir.y * mid };
+          const k = g.thickness / 2 + 100;
+          const n = { x: -g.dir.y * k, y: g.dir.x * k };
+          return [{ a: { x: c.x + n.x, y: c.y + n.y }, b: { x: c.x - n.x, y: c.y - n.y } }];
+        }),
+    [estimate.openings, estimate.geometry],
+  );
   const heating = useMemo(
-    () => (heatingOn ? computeHeating(rooms.filter((r) => !noHeatIds.has(r.id)), heatingCfg, project.collector) : null),
-    [heatingOn, rooms, noHeatIds, heatingCfg, project.collector],
+    () =>
+      heatingOn
+        ? computeHeating(rooms.filter((r) => !noHeatIds.has(r.id)), heatingCfg, project.collector, doorPasses, rooms)
+        : null,
+    [heatingOn, rooms, noHeatIds, heatingCfg, project.collector, doorPasses],
   );
   function setRoomHeated(roomId: number, heated: boolean) {
     const room = rooms.find((r) => r.id === roomId);
@@ -489,6 +553,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
         ring: { settings: cfg.ring, result: ring },
         ringFormwork: { settings: cfg.ringFormwork, result: ringFormwork },
         screed: { settings: screedCfg, result: screed },
+        columns: columnsCalc ? { settings: colCfg, result: columnsCalc, count: columns.length } : undefined,
         heating: heating ? { settings: heatingCfg, result: heating, pipeDiameter: screedCfg.pipeDiameter } : undefined,
       });
     } catch (err) {
@@ -503,17 +568,70 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
   const select = useCallback((sel: Selection) => {
     setSelection(sel);
   }, []);
+  /** Что выделили, открывая меню, — после закрытия меню выделение снимаем (иначе синий оттенок искажает цвет) */
+  const menuSelRef = useRef<Selection>(null);
   const openMenu = useCallback((sel: NonNullable<Selection>, x: number, y: number) => {
     setSelection(sel);
+    menuSelRef.current = sel;
     setMenu({ sel, x, y });
   }, []);
-  const closeMenu = useCallback(() => setMenu(null), []);
+  const closeMenu = useCallback(() => {
+    const t = menuSelRef.current;
+    menuSelRef.current = null;
+    if (t) setSelection((s) => (s && s.kind === t.kind && s.id === t.id ? null : s));
+    setMenu(null);
+    setObjMenu(null);
+  }, []);
+  // ---- цвета объектов в 3D
+  const [showCuts, setShowCuts] = usePersistentState<{ on: boolean }>('homebuilder.showCuts', { on: true });
+  const [colorDraft, setColorDraft] = useState<{ key: string; value: string } | null>(null);
+  const withColor = (c: SceneColors, key: string, value: string | null): SceneColors => {
+    const [k, id] = key.split('.') as [keyof SceneColors, string?];
+    if (id != null) {
+      const rec = { ...((c[k] as Record<number, string> | undefined) ?? {}) };
+      if (value) rec[Number(id)] = value;
+      else delete rec[Number(id)];
+      return { ...c, [k]: rec };
+    }
+    const next = { ...c };
+    if (value) (next as Record<string, unknown>)[k] = value;
+    else delete next[k];
+    return next;
+  };
+  const sceneColors = useMemo(() => {
+    const base = project.colors ?? {};
+    return colorDraft ? withColor(base, colorDraft.key, colorDraft.value) : base;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project.colors, colorDraft]);
+  const colorOf = (key: string): string | undefined => {
+    const [k, id] = key.split('.') as [keyof SceneColors, string?];
+    const v = (project.colors ?? {})[k];
+    return id != null ? (v as Record<number, string> | undefined)?.[Number(id)] : (v as string | undefined);
+  };
+  /** Строка выбора цвета: key — 'foundation' или 'walls.5' */
+  const colorRow = (label: string, key: string, fallback: string) => (
+    <ColorField
+      key={key}
+      label={label}
+      value={colorOf(key)}
+      fallback={fallback}
+      onPreview={(v) => setColorDraft({ key, value: v })}
+      onChange={(v) => {
+        setColorDraft(null);
+        history.set((p) => ({ ...p, colors: withColor(p.colors ?? {}, key, v) }));
+      }}
+    />
+  );
+
+  /** Меню общего объекта из 3D (фундамент, гидроизоляция, пол, армопояс) */
+  const [objMenu, setObjMenu] = useState<{ kind: Object3D; x: number; y: number } | null>(null);
 
   function deleteSelection() {
     if (!selection) return;
     if (selection.kind === 'wall') deleteWall(selection.id);
     else if (selection.kind === 'slab') deleteSlab(selection.id);
     else if (selection.kind === 'line') deleteLine(selection.id);
+    else if (selection.kind === 'column') deleteColumn(selection.id);
     else deleteOpening(selection.id);
   }
 
@@ -541,7 +659,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
         e.preventDefault();
         return;
       }
-      const tools: Record<string, Tool> = { KeyV: 'select', KeyW: 'wall', KeyO: 'window', KeyD: 'door', KeyP: 'slab', KeyL: 'line', KeyR: 'ruler' };
+      const tools: Record<string, Tool> = { KeyV: 'select', KeyW: 'wall', KeyO: 'window', KeyD: 'door', KeyP: 'slab', KeyL: 'line', KeyR: 'ruler', KeyC: 'column' };
       if (tools[e.code]) setTool(tools[e.code]);
     };
     window.addEventListener('keydown', onKey);
@@ -550,6 +668,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
 
   const menuWall = menu?.sel.kind === 'wall' ? walls.find((w) => w.id === menu.sel.id) : undefined;
   const menuSlab = menu?.sel.kind === 'slab' ? slabs.find((x) => x.id === menu.sel.id) : undefined;
+  const menuColumn = menu?.sel.kind === 'column' ? columns.find((x) => x.id === menu.sel.id) : undefined;
   const menuLine = menu?.sel.kind === 'line' ? lines.find((x) => x.id === menu.sel.id) : undefined;
   const menuOpening = menu?.sel.kind === 'opening' ? project.openings.find((o) => o.id === menu.sel.id) : undefined;
   const openingData = useMemo(() => new Map(openings.map((o) => [o.id, o])), [openings]);
@@ -600,6 +719,14 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
             onChange={setC('rebar')}
           />
         )}
+
+        <ColumnsPanel
+          settings={colCfg}
+          result={columnsCalc}
+          count={columns.length}
+          onChange={setC('columns')}
+          onPlace={() => setTool('column')}
+        />
 
         <ScreedPanel
           settings={screedCfg}
@@ -703,6 +830,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 ['window', 'Окно', 'O'],
                 ['door', 'Дверь', 'D'],
                 ['slab', 'Плита', 'P'],
+                ['column', 'Колонна', 'C'],
                 ['line', 'Линия', 'L'],
                 ['ruler', 'Линейка', 'R'],
               ] as const
@@ -775,7 +903,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
             {(
               [
                 ['plan', 'План'],
-                ['split', 'План + 3D'],
+                ['split', 'План+3D'],
                 ['3d', '3D'],
               ] as const
             ).map(([m, label]) => (
@@ -791,7 +919,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
             disabled={pdfBusy || walls.length === 0}
             title="Скачать смету по всем разделам в PDF"
           >
-            {pdfBusy ? 'Формирую…' : '⬇ Смета PDF'}
+            {pdfBusy ? 'Формирую…' : '⬇ PDF'}
           </button>
         </div>
 
@@ -818,6 +946,15 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 onAddSlab={addSlab}
                 lines={lines}
                 onAddLine={addLine}
+                columns={columns}
+                onAddColumn={addColumn}
+                onColumnMove={(id, pt, commit) => {
+                  if (commit) {
+                    setColumnDraft(null);
+                    const c = (project.columns ?? []).find((x) => x.id === id);
+                    if (c && (c.x !== pt.x || c.y !== pt.y)) updateColumn({ ...c, x: pt.x, y: pt.y });
+                  } else setColumnDraft({ id, p: pt });
+                }}
                 pipes={heating && heatingCfg.showPlan ? heating.loops.map((l) => [l.path, ...l.leads]) : null}
                 collector={heatingOn && heatingCfg.enabled ? (project.collector ?? null) : null}
                 onPlaceCollector={(pt) => {
@@ -861,6 +998,10 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 openingData={openingData}
                 foundation={foundation}
                 rebarLines={showRebar && rebar ? rebar.lines : null}
+                columns={columns.map((c) => ({ id: c.id, rect: columnRect(c), height: c.height ?? cfg.height }))}
+                selectedColumnId={selection?.kind === 'column' ? selection.id : null}
+                onSelectColumn={(id) => select({ kind: 'column', id })}
+                onColumnMenu={(id, x, y) => openMenu({ kind: 'column', id }, x, y)}
                 pipes={
                   heating && heatingCfg.show3d
                     ? {
@@ -914,6 +1055,13 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 onSelectOpening={(id) => select({ kind: 'opening', id })}
                 onWallMenu={(id, x, y) => openMenu({ kind: 'wall', id }, x, y)}
                 onOpeningMenu={(id, x, y) => openMenu({ kind: 'opening', id }, x, y)}
+                onObjectMenu={(kind, x, y) => {
+                  setMenu(null);
+                  setObjMenu({ kind, x, y });
+                }}
+                colors={sceneColors}
+                showCuts={showCuts.on}
+                onShowCuts={(on) => setShowCuts({ on })}
                 onOpeningDrag={setDraft}
                 onOpeningDragEnd={(op) => {
                   setDraft(null);
@@ -953,6 +1101,10 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
             onDelete={() => deleteWall(menuWall.id)}
             onClose={closeMenu}
           />
+          <div className="color-block">
+            {colorRow('Цвет блоков стены', `walls.${menuWall.id}`, DEFAULT_COLORS.whole)}
+            {colorRow('Цвет U-блоков (все стены)', 'uBlock', DEFAULT_COLORS.uBlock)}
+          </div>
         </ContextMenu>
       )}
       {menu && menuSlab && (
@@ -964,6 +1116,75 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
             onDelete={() => deleteSlab(menuSlab.id)}
             onClose={closeMenu}
           />
+          <div className="color-block">{colorRow('Цвет плиты (вся плита)', 'foundation', DEFAULT_COLORS.foundation)}</div>
+        </ContextMenu>
+      )}
+      {objMenu && (
+        <ContextMenu key={`obj-${objMenu.kind}`} x={objMenu.x} y={objMenu.y} onClose={closeMenu}>
+          <PanelInMenu.Provider value={true}>
+            <button type="button" className="icon menu-close" onClick={closeMenu} aria-label="Закрыть">
+              ×
+            </button>
+            <div className="color-block menu-colors">
+              {objMenu.kind === 'foundation' && (
+                <>
+                  {colorRow('Цвет плиты', 'foundation', DEFAULT_COLORS.foundation)}
+                  {colorRow('Цвет подушки', 'cushion', DEFAULT_COLORS.cushion)}
+                </>
+              )}
+              {objMenu.kind === 'baseCourse' && (
+                <>
+                  {colorRow('Цвет гидроизоляции', 'waterproof', DEFAULT_COLORS.waterproof)}
+                  {colorRow('Цвет раствора', 'mortar', DEFAULT_COLORS.mortar)}
+                </>
+              )}
+              {objMenu.kind === 'screed' && (
+                <>
+                  {colorRow('Цвет стяжки', 'screed', DEFAULT_COLORS.screed)}
+                  {colorRow('Цвет утеплителя', 'insulation', DEFAULT_COLORS.insulation)}
+                </>
+              )}
+              {objMenu.kind === 'ring' && colorRow('Цвет армопояса', 'ring', DEFAULT_COLORS.ring)}
+            </div>
+            {objMenu.kind === 'foundation' && (
+              <FoundationPanel
+                settings={cfg.foundation}
+                result={foundation}
+                onChange={setC('foundation')}
+                seeThrough={slabSeeThrough}
+                onSeeThrough={setSlabSeeThrough}
+              />
+            )}
+            {objMenu.kind === 'baseCourse' && (
+              <BaseCoursePanel settings={cfg.baseCourse} result={baseCourse} onChange={setC('baseCourse')} />
+            )}
+            {objMenu.kind === 'screed' && (
+              <ScreedPanel
+                settings={screedCfg}
+                result={screed}
+                floorOffset={floorOffset}
+                onChange={setC('screed')}
+                seeThrough={floorSeeThrough}
+                onSeeThrough={setFloorSeeThrough}
+              />
+            )}
+            {objMenu.kind === 'ring' && (
+              <RingPanel settings={cfg.ring} result={ring} show3d={showRing} onShow3d={setShowRing} onChange={setC('ring')} />
+            )}
+          </PanelInMenu.Provider>
+        </ContextMenu>
+      )}
+      {menu && menuColumn && (
+        <ContextMenu key={`c${menuColumn.id}`} x={menu.x} y={menu.y} onClose={closeMenu}>
+          <ColumnPanel
+            column={menuColumn}
+            calc={columnsCalc?.items.find((i) => i.id === menuColumn.id)}
+            defaultHeight={cfg.height}
+            onChange={updateColumn}
+            onDelete={() => deleteColumn(menuColumn.id)}
+            onClose={closeMenu}
+          />
+          <div className="color-block">{colorRow('Цвет в 3D', `columns.${menuColumn.id}`, DEFAULT_COLORS.column)}</div>
         </ContextMenu>
       )}
       {menu && menuLine && (
@@ -989,6 +1210,13 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
             onDelete={() => deleteOpening(menuOpening.id)}
             onClose={closeMenu}
           />
+          <div className="color-block">
+            {colorRow(
+              'Цвет в 3D',
+              `openings.${menuOpening.id}`,
+              menuOpening.kind === 'window' ? DEFAULT_COLORS.window : DEFAULT_COLORS.door,
+            )}
+          </div>
         </ContextMenu>
       )}
     </div>

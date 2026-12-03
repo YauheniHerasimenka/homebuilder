@@ -17,6 +17,8 @@ export interface HeatingSettings {
   riser: number;
   /** Запас трубы на каждую петлю — дотянуть до коллектора/техники, мм */
   reserve: number;
+  /** Подводки через дверные проёмы (иначе — напрямую сквозь стены) */
+  leadsViaDoors: boolean;
   /** Труба в бухтах, м */
   coilM: number;
   /** Крепление трубы к сетке — через, мм */
@@ -33,6 +35,7 @@ export const DEFAULT_HEATING: HeatingSettings = {
   leadDefault: 3000,
   riser: 500,
   reserve: 2000,
+  leadsViaDoors: true,
   coilM: 200,
   clipStep: 400,
   showPlan: true,
@@ -150,23 +153,122 @@ function chunk<T>(xs: T[], k: number): T[][] {
   return out;
 }
 
-/** Подводки: от коллектора по прямым углом к началу змейки и от её конца обратно (со сдвигом, чтобы не сливались). */
-function leadPaths(c: Point, path: Point[], n: number): Point[][] {
+/** Дверной проём для подводок: точки по обе стороны стены (в помещениях) */
+export interface DoorPass {
+  a: Point;
+  b: Point;
+}
+
+/** Помещения, в которых точка (коллектор может стоять в стене — допуск) */
+function roomsAt(rooms: Room[], p: Point, tol: number) {
+  return rooms.filter((r) => r.rects.some((q) => p.x >= q.x0 - tol && p.x <= q.x1 + tol && p.y >= q.y0 - tol && p.y <= q.y1 + tol));
+}
+
+interface Node {
+  p: Point;
+  rooms: Set<number>;
+  /** Индекс двери и сторона — для прохода сквозь проём */
+  door?: number;
+}
+
+/**
+ * Маршрут подводки от коллектора до точки в помещении: по помещениям и через дверные проёмы
+ * (кратчайший по длине с прямыми углами). null — нет пути через двери.
+ */
+function routeThroughDoors(
+  c: Point,
+  target: Point,
+  targetRoom: number,
+  rooms: Room[],
+  doors: DoorPass[],
+  /** Сдвиг промежуточных точек, чтобы подводки разных петель не сливались */
+  shift = 0,
+): Point[] | null {
+  const ids = (p: Point, tol: number) => new Set(roomsAt(rooms, p, tol).map((r) => r.id));
+  const nodes: Node[] = [{ p: c, rooms: ids(c, 400) }];
+  doors.forEach((d, i) => {
+    nodes.push({ p: d.a, rooms: ids(d.a, 1), door: i });
+    nodes.push({ p: d.b, rooms: ids(d.b, 1), door: i });
+  });
+  nodes.push({ p: target, rooms: new Set([targetRoom]) });
+  const T = nodes.length - 1;
+  const share = (a: Node, b: Node) => [...a.rooms].some((r) => b.rooms.has(r));
+
+  const dist = nodes.map(() => Infinity);
+  const prev = nodes.map(() => -1);
+  const done = nodes.map(() => false);
+  dist[0] = 0;
+  for (;;) {
+    let u = -1;
+    for (let i = 0; i < nodes.length; i++) if (!done[i] && dist[i] < Infinity && (u < 0 || dist[i] < dist[u])) u = i;
+    if (u < 0 || u === T) break;
+    done[u] = true;
+    for (let v = 0; v < nodes.length; v++) {
+      if (done[v] || v === u || v === 0) continue;
+      const through = nodes[u].door != null && nodes[u].door === nodes[v].door;
+      if (!through && !share(nodes[u], nodes[v])) continue;
+      const w = through ? Math.hypot(nodes[u].p.x - nodes[v].p.x, nodes[u].p.y - nodes[v].p.y) : manhattan(nodes[u].p, nodes[v].p);
+      if (dist[u] + w < dist[v]) {
+        dist[v] = dist[u] + w;
+        prev[v] = u;
+      }
+    }
+  }
+  if (dist[T] === Infinity) return null;
+  const order: number[] = [];
+  for (let v = T; v >= 0; v = prev[v]) order.unshift(v);
+  for (const i of order) if (i !== T) nodes[i] = { ...nodes[i], p: { x: nodes[i].p.x + shift, y: nodes[i].p.y + shift } };
+
+  // точки маршрута → ломаная с прямыми углами; к двери подходим и от неё уходим поперёк стены
+  const out: Point[] = [nodes[order[0]].p];
+  for (let i = 1; i < order.length; i++) {
+    const a = nodes[order[i - 1]];
+    const b = nodes[order[i]];
+    const through = a.door != null && a.door === b.door;
+    if (!through && a.p.x !== b.p.x && a.p.y !== b.p.y) {
+      // поперёк стены у двери b — последний отрезок вдоль направления прохода
+      const dirOf = (n: Node) => {
+        const d = doors[n.door!];
+        return Math.abs(d.a.x - d.b.x) > Math.abs(d.a.y - d.b.y) ? 'x' : 'y';
+      };
+      let corner: Point = { x: b.p.x, y: a.p.y };
+      if (b.door != null) corner = dirOf(b) === 'x' ? { x: a.p.x, y: b.p.y } : { x: b.p.x, y: a.p.y };
+      else if (a.door != null) corner = dirOf(a) === 'x' ? { x: b.p.x, y: a.p.y } : { x: a.p.x, y: b.p.y };
+      out.push(corner);
+    }
+    out.push(b.p);
+  }
+  return out;
+}
+
+
+function pathLen(p: Point[]) {
+  let s = 0;
+  for (let i = 1; i < p.length; i++) s += Math.hypot(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y);
+  return s;
+}
+
+/** Подводки петли: подача (коллектор → начало змейки) и обратка (конец → коллектор). */
+function leadPaths(c: Point, path: Point[], n: number, roomId: number, rooms: Room[], doors: DoorPass[]): Point[][] {
   const s = path[0];
   const e = path[path.length - 1];
+  const go = (t: Point, d: number) =>
+    routeThroughDoors(c, t, roomId, rooms, doors, d) ?? [
+      { x: c.x + d, y: c.y + d },
+      { x: c.x + d, y: t.y },
+      t,
+    ];
   const o = (n - 1) * 40;
-  const cx1 = c.x + o;
-  const cx2 = c.x + o + 20;
-  return [
-    [{ x: cx1, y: c.y }, { x: cx1, y: s.y }, s],
-    [e, { x: cx2, y: e.y }, { x: cx2, y: c.y }],
-  ];
+  return [go(s, o), go(e, o + 20).reverse()];
 }
 
 export function computeHeating(
   rooms: Room[],
   s: HeatingSettings,
   collector: Point | null | undefined,
+  /** Двери и все помещения (в т.ч. без тёплого пола) — подводки идут через них */
+  doors: DoorPass[] = [],
+  allRooms: Room[] = rooms,
 ): HeatingResult | null {
   if (!s.enabled || !rooms.length || s.step < 50) return null;
   const warnings: string[] = [];
@@ -184,9 +286,11 @@ export function computeHeating(
     });
     if (!runs.length) continue;
 
-    const leadFor = (path: Point[]) =>
+    const leadsOf = (path: Point[], k: number) =>
+      collector ? leadPaths(collector, path, k, room.id, allRooms, s.leadsViaDoors ? doors : []) : [];
+    const leadFor = (path: Point[], k = n + 1) =>
       collector
-        ? manhattan(collector, path[0]) + manhattan(collector, path[path.length - 1]) + 2 * s.riser
+        ? leadsOf(path, k).reduce((a, p) => a + pathLen(p), 0) + 2 * s.riser
         : 2 * (s.leadDefault + s.riser);
 
     // делим на петли, пока каждая (с подводкой) не уложится в максимум
@@ -201,8 +305,8 @@ export function computeHeating(
     }
     for (const g of groups) {
       const lp = loopPath(g);
-      const lead = leadFor(lp.path);
       n++;
+      const lead = leadFor(lp.path, n);
       const total = (lp.length + lead + s.reserve) / 1000;
       if (total - s.reserve / 1000 > s.maxLoopM + 0.01) {
         warnings.push(`Петля ${n} (помещение ${room.id}) — ${total.toFixed(0)} м, больше ${s.maxLoopM} м: коллектор далеко.`);
@@ -214,7 +318,7 @@ export function computeHeating(
         leadM: lead / 1000,
         totalM: total,
         path: lp.path,
-        leads: collector ? leadPaths(collector, lp.path, n) : [],
+        leads: leadsOf(lp.path, n),
       });
     }
   }

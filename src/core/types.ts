@@ -77,6 +77,31 @@ export interface SketchLine {
   style: SketchStyle;
 }
 
+/** Монолитная колонна: центр и сечение на плане, мм; высота null — как у кладки */
+export interface Column {
+  id: number;
+  x: number;
+  y: number;
+  w: number;
+  d: number;
+  height?: number | null;
+}
+
+/** Свои цвета объектов в 3D (не заданы — по умолчанию) */
+export interface SceneColors {
+  walls?: Record<number, string>;
+  openings?: Record<number, string>;
+  columns?: Record<number, string>;
+  uBlock?: string;
+  foundation?: string;
+  cushion?: string;
+  waterproof?: string;
+  mortar?: string;
+  insulation?: string;
+  screed?: string;
+  ring?: string;
+}
+
 export interface Project {
   walls: Wall[];
   openings: Opening[];
@@ -86,6 +111,8 @@ export interface Project {
   collector?: Point | null;
   /** Помещения без тёплого пола — по точке внутри помещения (номера комнат пересчитываются) */
   noHeating?: Point[];
+  columns?: Column[];
+  colors?: SceneColors;
 }
 
 export interface WallInput {

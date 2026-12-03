@@ -2,7 +2,8 @@ import { planCuts, type CutNeed } from './cutting';
 import { computeWallGeometry, orientation, rowSpan, type WallGeometry } from './geometry';
 import { gridPieces, layoutWall, MIN_STRIP, rowPhase, type Rect, type RowSpan, type WallLayout } from './layout';
 import { openingName, openingRect } from './openings';
-import type { BlockSize, LayoutSettings, Material, Opening, OpeningKind, PlacedBlock, Wall, WallRole } from './types';
+import { columnInWall } from './columns';
+import type { BlockSize, Column, LayoutSettings, Material, Opening, OpeningKind, PlacedBlock, Wall, WallRole } from './types';
 import { autoRoles, resolveRole } from './wallRoles';
 
 export interface ProjectInput {
@@ -17,6 +18,8 @@ export interface ProjectInput {
   doorBottom?: number;
   /** Армопояс поверх кладки */
   ring?: RingGeometrySettings;
+  /** Колонны — в стенах под них вырезается кладка */
+  columns?: Column[];
 }
 
 export type RingKind = 'u' | 'monolith';
@@ -236,7 +239,14 @@ export function estimateProject(p: ProjectInput, s: LayoutSettings): ProjectEsti
     const layout = layoutWall(
       { length: g.length, height: wallH, block: w.block },
       s,
-      [...opRects.map((o) => o.rect), ...mergedLintels],
+      [
+        ...opRects.map((o) => o.rect),
+        ...mergedLintels,
+        ...(p.columns ?? []).flatMap((c) => {
+          const r = columnInWall(c, g, Math.min(c.height ?? wallH, wallH));
+          return r ? [r] : [];
+        }),
+      ],
       spanOf,
     );
 

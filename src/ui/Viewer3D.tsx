@@ -1,6 +1,6 @@
 import { Edges, OrbitControls } from '@react-three/drei';
 import { Canvas, useThree, type ThreeEvent } from '@react-three/fiber';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as THREE from 'three';
 import type { OpeningResult, RingResult } from '../core/estimate';
 import type { FoundationResult, PlanRect } from '../core/foundation';
@@ -8,12 +8,14 @@ import type { BaseCourseResult } from '../core/baseCourse';
 import type { RebarLine } from '../core/rebar';
 import type { WallGeometry } from '../core/geometry';
 import { applyDrag, openingName, type DragMode, type OpeningLimits } from '../core/openings';
-import type { Opening, PieceKind, PlacedBlock, Point } from '../core/types';
+import type { Opening, PieceKind, PlacedBlock, Point, SceneColors } from '../core/types';
 import { PIPE_COLORS } from './PlanEditor';
 
 const MM = 0.001;
 /** Визуальный зазор между блоками, мм — чтобы были видны швы */
 const GAP = 5;
+/** Сколько «клея» добавить к подложке поверх визуального зазора (шов кладки ~2 мм + запас), мм */
+const JOINT_FILL = 3;
 const SELECT_TINT = new THREE.Color('#4f8fe8');
 const ACCENT = '#2f7de1';
 
@@ -23,6 +25,22 @@ export const KIND_COLORS: Record<PieceKind, string> = {
   'cut-offcut': '#7db67a',
 };
 const U_COLOR = '#a58bd6';
+
+/** Цвета по умолчанию (свои — в проекте, SceneColors) */
+export const DEFAULT_COLORS = {
+  whole: KIND_COLORS.whole,
+  uBlock: U_COLOR,
+  foundation: '#a3a7ad',
+  cushion: '#d6bf8a',
+  waterproof: '#2a2c30',
+  mortar: '#b9b4a6',
+  insulation: '#9fc6e8',
+  screed: '#6f6c66',
+  ring: '#9fa4ab',
+  column: '#8d9196',
+  window: '#7fb8e8',
+  door: '#9c6b43',
+};
 
 export const KIND_LABELS: Record<PieceKind, string> = {
   whole: 'целый блок',
@@ -44,6 +62,11 @@ interface Props {
   baseCourse: BaseCourseResult | null;
   /** Пирог пола в комнатах: утеплитель и стяжка от верха плиты, мм */
   floor: { rects: PlanRect[]; insulation: number; screed: number; seeThrough: boolean } | null;
+  /** Колонны: прямоугольник на плане и высота от низа кладки, мм */
+  columns: { id: number; rect: PlanRect; height: number }[];
+  selectedColumnId: number | null;
+  onSelectColumn: (id: number) => void;
+  onColumnMenu: (id: number, clientX: number, clientY: number) => void;
   /** Трубы тёплого пола: петли и высота оси трубы над верхом плиты, мм */
   pipes: { paths: Point[][][]; y: number } | null;
   /** Насколько армопояс выше кладки, мм */
@@ -60,6 +83,13 @@ interface Props {
   onOpeningMenu: (id: number, clientX: number, clientY: number) => void;
   onOpeningDrag: (op: Opening) => void;
   onOpeningDragEnd: (op: Opening | null) => void;
+  /** ПКМ по фундаменту, гидроизоляции, полу, армопоясу — настройки раздела */
+  onObjectMenu: (kind: Object3D, clientX: number, clientY: number) => void;
+  /** Свои цвета объектов */
+  colors: SceneColors;
+  /** Подсвечивать подрезки цветом */
+  showCuts: boolean;
+  onShowCuts: (v: boolean) => void;
 }
 
 /** Точка на стене (вдоль кладки along, высота y) → мир three.js: план (x, y) → (X, Z), высота → Y. */
@@ -75,7 +105,26 @@ interface Bounds {
   h: number;
 }
 
-type Hover = { type: 'block'; b: PlacedBlock } | { type: 'opening'; o: OpeningResult } | null;
+/** Общие объекты в 3D, у которых меню — настройки раздела */
+export type Object3D = 'foundation' | 'baseCourse' | 'screed' | 'ring';
+
+const OBJECT_LABELS: Record<Object3D, string> = {
+  foundation: 'Фундаментная плита',
+  baseCourse: 'Гидроизоляция и раствор под первым рядом',
+  screed: 'Пол: утеплитель и стяжка',
+  ring: 'Монолитный армопояс',
+};
+
+type Hover =
+  | { type: 'block'; b: PlacedBlock }
+  | { type: 'opening'; o: OpeningResult }
+  | { type: 'object'; kind: Object3D }
+  | { type: 'column'; id: number }
+  | null;
+
+/** Подсветка при наведении */
+const HL = { emissive: ACCENT, emissiveIntensity: 0.35 };
+const NO_HL = { emissive: '#000000', emissiveIntensity: 0 };
 
 export function Viewer3D(props: Props) {
   const { blocks, geometry, openings, height, maxRow, fitToken, foundation } = props;
@@ -115,6 +164,11 @@ export function Viewer3D(props: Props) {
   }, [geometry, height, base, props.ringHeight]);
 
   const hoverOpening = hover?.type === 'opening' ? props.openingData.get(hover.o.id) : undefined;
+  const hl = (k: Object3D) => hover?.type === 'object' && hover.kind === k;
+  const pick = {
+    onHover: (k: Object3D | null) => !dragging && setHover(k ? { type: 'object', kind: k } : null),
+    onMenu: props.onObjectMenu,
+  };
 
   return (
     <div className="viewer">
@@ -122,10 +176,41 @@ export function Viewer3D(props: Props) {
         <hemisphereLight args={['#ffffff', '#9a9a9a', 1.1]} />
         <directionalLight position={[8, 14, 10]} intensity={1.5} />
         <directionalLight position={[-10, 6, -8]} intensity={0.6} />
-        {foundation && <Slab f={foundation} seeThrough={props.slabSeeThrough || !!props.rebarLines} />}
+        {foundation && (
+          <Pick kind="foundation" {...pick}>
+            <Slab
+              f={foundation}
+              seeThrough={props.slabSeeThrough || !!props.rebarLines}
+              hl={hl('foundation')}
+              color={props.colors.foundation ?? DEFAULT_COLORS.foundation}
+              cushionColor={props.colors.cushion ?? DEFAULT_COLORS.cushion}
+            />
+          </Pick>
+        )}
         {props.rebarLines && <Rebar lines={props.rebarLines} />}
-        {props.baseCourse && <BaseLayers bc={props.baseCourse} geometry={geometry} y0={slabTop} />}
-        {props.floor && <FloorLayers floor={props.floor} y0={slabTop} />}
+        {props.baseCourse && (
+          <Pick kind="baseCourse" {...pick}>
+            <BaseLayers
+              bc={props.baseCourse}
+              geometry={geometry}
+              y0={slabTop}
+              hl={hl('baseCourse')}
+              wpColor={props.colors.waterproof ?? DEFAULT_COLORS.waterproof}
+              mortarColor={props.colors.mortar ?? DEFAULT_COLORS.mortar}
+            />
+          </Pick>
+        )}
+        {props.floor && (
+          <Pick kind="screed" {...pick}>
+            <FloorLayers
+              floor={props.floor}
+              y0={slabTop}
+              hl={hl('screed')}
+              insColor={props.colors.insulation ?? DEFAULT_COLORS.insulation}
+              screedColor={props.colors.screed ?? DEFAULT_COLORS.screed}
+            />
+          </Pick>
+        )}
         {props.pipes &&
           props.pipes.paths.map((path, i) => (
             <Rebar
@@ -138,12 +223,33 @@ export function Viewer3D(props: Props) {
           ))}
         <group position={[0, base * MM, 0]}>
         {props.masonryLines && <Rebar lines={props.masonryLines} color="#111111" />}
-        <MonolithRings rings={props.rings} geometry={geometry} seeThrough={!!props.masonryLines} />
+        {props.columns.map((c) => (
+          <Column3D
+            key={`col${c.id}`}
+            c={c}
+            selected={props.selectedColumnId === c.id}
+            onSelect={props.onSelectColumn}
+            onMenu={props.onColumnMenu}
+            onHover={(on) => !dragging && setHover(on ? { type: 'column', id: c.id } : null)}
+            color={props.colors.columns?.[c.id] ?? DEFAULT_COLORS.column}
+          />
+        ))}
+        <Pick kind="ring" {...pick}>
+          <MonolithRings
+            rings={props.rings}
+            geometry={geometry}
+            seeThrough={!!props.masonryLines}
+            hl={hl('ring')}
+            color={props.colors.ring ?? DEFAULT_COLORS.ring}
+          />
+        </Pick>
         <Blocks
           blocks={visible}
           seeThrough={!!props.masonryLines}
           geometry={geometry}
           selectedWallId={props.selectedWallId}
+          colors={props.colors}
+          showCuts={props.showCuts}
           onHover={(b) => !dragging && setHover(b ? { type: 'block', b } : null)}
           onSelectWall={props.onSelectWall}
           onWallMenu={props.onWallMenu}
@@ -154,7 +260,7 @@ export function Viewer3D(props: Props) {
         <Openings {...props} setDragging={setDragging} onHover={(o) => !dragging && setHover(o ? { type: 'opening', o } : null)} />
         </group>
         <gridHelper
-          args={[Math.ceil(bounds.size + 20), Math.ceil(bounds.size + 20), '#8a8a8a', '#b5b5b5']}
+          args={[Math.ceil(bounds.size + 20), Math.ceil(bounds.size + 20), ...gridColors()]}
           position={[bounds.cx, -0.001, bounds.cz]}
         />
         <OrbitControls makeDefault enableDamping dampingFactor={0.12} />
@@ -162,14 +268,20 @@ export function Viewer3D(props: Props) {
       </Canvas>
 
       <div className="legend">
-        {(Object.keys(KIND_COLORS) as PieceKind[]).map((k) => (
-          <span key={k}>
-            <i style={{ background: KIND_COLORS[k] }} />
-            {KIND_LABELS[k]}
-          </span>
-        ))}
+        <label title="Красить подрезанные блоки (добор из нового блока / из обрезка)">
+          <input type="checkbox" checked={props.showCuts} onChange={(e) => props.onShowCuts(e.target.checked)} />
+          подрезки
+        </label>
+        {(Object.keys(KIND_COLORS) as PieceKind[])
+          .filter((k) => props.showCuts || k === 'whole')
+          .map((k) => (
+            <span key={k}>
+              <i style={{ background: k === 'whole' ? DEFAULT_COLORS.whole : KIND_COLORS[k] }} />
+              {k === 'whole' && !props.showCuts ? 'блок' : KIND_LABELS[k]}
+            </span>
+          ))}
         <span>
-          <i style={{ background: U_COLOR }} />
+          <i style={{ background: props.colors.uBlock ?? U_COLOR }} />
           U-блок (перемычки, армопояс)
         </span>
         {foundation && (
@@ -195,6 +307,18 @@ export function Viewer3D(props: Props) {
           </span>
         </div>
       )}
+      {hover?.type === 'object' && (
+        <div className="hover-card">
+          <strong>{OBJECT_LABELS[hover.kind]}</strong>
+          <span>ПКМ — настройки раздела</span>
+        </div>
+      )}
+      {hover?.type === 'column' && (
+        <div className="hover-card">
+          <strong>Колонна {hover.id}</strong>
+          <span>Клик — выбрать · ПКМ — размеры и высота</span>
+        </div>
+      )}
       {hover?.type === 'opening' && hoverOpening && (
         <div className="hover-card">
           <strong>
@@ -207,13 +331,61 @@ export function Viewer3D(props: Props) {
           <span>Тяните проём или ручки на краях · ПКМ — параметры</span>
         </div>
       )}
-      <div className="viewer-hint">ЛКМ — вращать · ПКМ (тянуть) — двигать · ПКМ по стене/проёму — параметры · колесо — масштаб</div>
+      <div className="viewer-hint">ЛКМ — вращать · ПКМ (тянуть) — двигать · ПКМ по любому объекту — параметры · колесо — масштаб</div>
     </div>
   );
 }
 
+/** Обёртка для общего объекта: наведение — подсветка и подсказка, ПКМ — меню раздела */
+function Pick({
+  kind,
+  onHover,
+  onMenu,
+  children,
+}: {
+  kind: Object3D;
+  onHover: (k: Object3D | null) => void;
+  onMenu: (k: Object3D, x: number, y: number) => void;
+  children: ReactNode;
+}) {
+  return (
+    <group
+      onPointerOver={(e) => {
+        e.stopPropagation();
+        onHover(kind);
+        document.body.style.cursor = 'context-menu';
+      }}
+      onPointerMove={(e) => e.stopPropagation()}
+      onPointerOut={() => {
+        onHover(null);
+        document.body.style.cursor = '';
+      }}
+      onContextMenu={(e: ThreeEvent<MouseEvent>) => {
+        if (e.delta > 4) return;
+        e.stopPropagation();
+        e.nativeEvent.preventDefault();
+        onMenu(kind, e.nativeEvent.clientX, e.nativeEvent.clientY);
+      }}
+    >
+      {children}
+    </group>
+  );
+}
+
 /** Утеплитель и стяжка в комнатах (полупрозрачно, чтобы не закрывать кладку) */
-function FloorLayers({ floor, y0 }: { floor: NonNullable<Props['floor']>; y0: number }) {
+function FloorLayers({
+  floor,
+  y0,
+  hl,
+  insColor,
+  screedColor,
+}: {
+  floor: NonNullable<Props['floor']>;
+  y0: number;
+  hl: boolean;
+  insColor: string;
+  screedColor: string;
+}) {
   const st = floor.seeThrough;
   const layer = (r: PlanRect, yb: number, h: number, color: string, opacity: number, key: string) =>
     h > 0 ? (
@@ -221,12 +393,12 @@ function FloorLayers({ floor, y0 }: { floor: NonNullable<Props['floor']>; y0: nu
         key={key}
         position={[((r.x0 + r.x1) / 2) * MM, (yb + h / 2) * MM, ((r.y0 + r.y1) / 2) * MM]}
         scale={[(r.x1 - r.x0) * MM, h * MM, (r.y1 - r.y0) * MM]}
-        raycast={() => null}
       >
         <boxGeometry args={[1, 1, 1]} />
         {/* key — three.js не подхватывает смену transparent на лету */}
         <meshStandardMaterial
           key={st ? 't' : 'o'}
+          {...(hl ? HL : NO_HL)}
           color={color}
           roughness={1}
           transparent={st}
@@ -237,9 +409,64 @@ function FloorLayers({ floor, y0 }: { floor: NonNullable<Props['floor']>; y0: nu
     ) : null;
   return (
     <group>
-      {floor.rects.map((r, i) => layer(r, y0, floor.insulation, '#9fc6e8', 0.55, `fi${i}`))}
-      {floor.rects.map((r, i) => layer(r, y0 + floor.insulation, floor.screed, '#6f6c66', 0.8, `fs${i}`))}
+      {floor.rects.map((r, i) => layer(r, y0, floor.insulation, insColor, 0.55, `fi${i}`))}
+      {floor.rects.map((r, i) => layer(r, y0 + floor.insulation, floor.screed, screedColor, 0.8, `fs${i}`))}
     </group>
+  );
+}
+
+/** Колонна в 3D: подсветка при наведении, клик — выбрать, ПКМ — меню */
+function Column3D({
+  c,
+  selected,
+  onSelect,
+  onMenu,
+  onHover,
+  color: base,
+}: {
+  color: string;
+  c: { id: number; rect: PlanRect; height: number };
+  selected: boolean;
+  onSelect: (id: number) => void;
+  onMenu: (id: number, x: number, y: number) => void;
+  onHover: (on: boolean) => void;
+}) {
+  const [hover, setHoverState] = useState(false);
+  const setHover = (on: boolean) => {
+    setHoverState(on);
+    onHover(on);
+  };
+  const color = selected ? '#4f8fe8' : base;
+  return (
+    <mesh
+      position={[((c.rect.x0 + c.rect.x1) / 2) * MM, (c.height / 2) * MM, ((c.rect.y0 + c.rect.y1) / 2) * MM]}
+      scale={[(c.rect.x1 - c.rect.x0) * MM, c.height * MM, (c.rect.y1 - c.rect.y0) * MM]}
+      onPointerOver={(e) => {
+        e.stopPropagation();
+        setHover(true);
+        document.body.style.cursor = 'pointer';
+      }}
+      onPointerOut={() => {
+        setHover(false);
+        document.body.style.cursor = '';
+      }}
+      onPointerMove={(e) => e.stopPropagation()}
+      onClick={(e: ThreeEvent<MouseEvent>) => {
+        if (e.delta > 4) return;
+        e.stopPropagation();
+        onSelect(c.id);
+      }}
+      onContextMenu={(e: ThreeEvent<MouseEvent>) => {
+        if (e.delta > 4) return;
+        e.stopPropagation();
+        e.nativeEvent.preventDefault();
+        onMenu(c.id, e.nativeEvent.clientX, e.nativeEvent.clientY);
+      }}
+    >
+      <boxGeometry args={[1, 1, 1]} />
+      <meshStandardMaterial color={color} roughness={0.9} {...(hover && !selected ? HL : NO_HL)} />
+      <Edges color={selected ? '#2f6fd1' : '#5d6166'} />
+    </mesh>
   );
 }
 
@@ -247,10 +474,16 @@ function BaseLayers({
   bc,
   geometry,
   y0,
+  hl,
+  wpColor,
+  mortarColor,
 }: {
   bc: BaseCourseResult;
   geometry: Map<number, WallGeometry>;
   y0: number;
+  hl: boolean;
+  wpColor: string;
+  mortarColor: string;
 }) {
   const mortarH = bc.height - bc.waterproofHeight;
   const box = (wallId: number, x0: number, x1: number, yb: number, yt: number, extra: number, key: string, color: string) => {
@@ -263,20 +496,19 @@ function BaseLayers({
         position={[p.x, p.y, p.z]}
         rotation={[0, wallRotY(g), 0]}
         scale={[(x1 - x0 + 2 * extra) * MM, (yt - yb) * MM, (g.thickness + 2 * extra) * MM]}
-        raycast={() => null}
       >
         <boxGeometry args={[1, 1, 1]} />
-        <meshStandardMaterial color={color} roughness={1} />
+        <meshStandardMaterial color={color} roughness={1} {...(hl ? HL : NO_HL)} />
       </mesh>
     );
   };
   return (
     <group>
       {bc.waterproofSegments.map((sg, i) =>
-        box(sg.wallId, sg.x0, sg.x1, y0, y0 + bc.waterproofHeight, bc.margin, `wp${i}`, '#2a2c30'),
+        box(sg.wallId, sg.x0, sg.x1, y0, y0 + bc.waterproofHeight, bc.margin, `wp${i}`, wpColor),
       )}
       {bc.mortarSegments.map((sg, i) =>
-        box(sg.wallId, sg.x0, sg.x1, y0 + bc.waterproofHeight, y0 + bc.waterproofHeight + mortarH, 0, `m${i}`, '#b9b4a6'),
+        box(sg.wallId, sg.x0, sg.x1, y0 + bc.waterproofHeight, y0 + bc.waterproofHeight + mortarH, 0, `m${i}`, mortarColor),
       )}
     </group>
   );
@@ -286,10 +518,14 @@ function MonolithRings({
   rings,
   geometry,
   seeThrough,
+  hl,
+  color,
 }: {
   rings: RingResult[];
   geometry: Map<number, WallGeometry>;
   seeThrough: boolean;
+  hl: boolean;
+  color: string;
 }) {
   return (
     <group>
@@ -305,12 +541,12 @@ function MonolithRings({
               position={[p.x, p.y, p.z]}
               rotation={[0, wallRotY(g), 0]}
               scale={[(r.rect.x1 - r.rect.x0) * MM, (r.rect.y1 - r.rect.y0) * MM, g.thickness * MM]}
-              raycast={() => null}
             >
               <boxGeometry args={[1, 1, 1]} />
               <meshStandardMaterial
                 key={seeThrough ? 'see-through' : 'solid'}
-                color="#9fa4ab"
+                {...(hl ? HL : NO_HL)}
+                color={color}
                 roughness={0.95}
                 transparent={seeThrough}
                 opacity={seeThrough ? 0.3 : 1}
@@ -341,7 +577,19 @@ function Rebar({ lines, color = '#c0462b' }: { lines: RebarLine[]; color?: strin
   );
 }
 
-function Slab({ f, seeThrough }: { f: FoundationResult; seeThrough: boolean }) {
+function Slab({
+  f,
+  seeThrough,
+  hl,
+  color,
+  cushionColor,
+}: {
+  f: FoundationResult;
+  seeThrough: boolean;
+  hl: boolean;
+  color: string;
+  cushionColor: string;
+}) {
   const box = (r: PlanRect, y0: number, y1: number) => ({
     position: [((r.x0 + r.x1) / 2) * MM, ((y0 + y1) / 2) * MM, ((r.y0 + r.y1) / 2) * MM] as [number, number, number],
     scale: [(r.x1 - r.x0) * MM, (y1 - y0) * MM, (r.y1 - r.y0) * MM] as [number, number, number],
@@ -349,12 +597,13 @@ function Slab({ f, seeThrough }: { f: FoundationResult; seeThrough: boolean }) {
   return (
     <group>
       {f.slab.map((r, i) => (
-        <mesh key={`s${i}`} {...box(r, f.bottom, f.top)} raycast={() => null}>
+        <mesh key={`s${i}`} {...box(r, f.bottom, f.top)}>
           <boxGeometry args={[1, 1, 1]} />
           {/* key: смена прозрачности требует нового материала, иначе three.js её не применяет */}
           <meshStandardMaterial
             key={seeThrough ? 'see-through' : 'solid'}
-            color="#a3a7ad"
+            {...(hl ? HL : NO_HL)}
+            color={color}
             roughness={0.95}
             transparent={seeThrough}
             opacity={seeThrough ? 0.25 : 1}
@@ -363,9 +612,9 @@ function Slab({ f, seeThrough }: { f: FoundationResult; seeThrough: boolean }) {
         </mesh>
       ))}
       {f.cushion.map((r, i) => (
-        <mesh key={`c${i}`} {...box(r, f.cushionBottom, f.bottom)} raycast={() => null}>
+        <mesh key={`c${i}`} {...box(r, f.cushionBottom, f.bottom)}>
           <boxGeometry args={[1, 1, 1]} />
-          <meshStandardMaterial color="#d6bf8a" roughness={1} transparent opacity={0.55} depthWrite={false} />
+          <meshStandardMaterial {...(hl ? HL : NO_HL)} color={cushionColor} roughness={1} transparent opacity={0.55} depthWrite={false} />
         </mesh>
       ))}
     </group>
@@ -441,7 +690,7 @@ function Openings(
         const c = wallPoint(g, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2);
         const rotY = wallRotY(g);
         const sel = o.id === selectedOpeningId;
-        const color = o.kind === 'window' ? '#7fb8e8' : '#9c6b43';
+        const color = props.colors.openings?.[o.id] ?? (o.kind === 'window' ? DEFAULT_COLORS.window : DEFAULT_COLORS.door);
         return (
           <group key={o.id}>
             <mesh
@@ -545,6 +794,8 @@ function Blocks({
   seeThrough,
   geometry,
   selectedWallId,
+  colors,
+  showCuts,
   onHover,
   onSelectWall,
   onWallMenu,
@@ -553,11 +804,54 @@ function Blocks({
   seeThrough: boolean;
   geometry: Map<number, WallGeometry>;
   selectedWallId: number | null;
+  colors: SceneColors;
+  showCuts: boolean;
   onHover: (b: PlacedBlock | null) => void;
   onSelectWall: (id: number) => void;
   onWallMenu: (id: number, clientX: number, clientY: number) => void;
 }) {
   const ref = useRef<THREE.InstancedMesh>(null);
+  /** «Клей» в швах: подложка за каждым блоком на всю длину/высоту с шагом, чуть тоньше стены — без просветов */
+  const jointRef = useRef<THREE.InstancedMesh>(null);
+
+  useLayoutEffect(() => {
+    const jm = jointRef.current;
+    if (!jm) return;
+    const m = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    const q = new THREE.Quaternion();
+    const yAxis = new THREE.Vector3(0, 1, 0);
+    const scale = new THREE.Vector3();
+    // соседи по ряду и ряд ниже — шов закрываем, только если с той стороны есть блок
+    const rows = new Map<string, PlacedBlock[]>();
+    for (const b of blocks) {
+      const k = `${b.wallId}:${b.row}`;
+      const list = rows.get(k);
+      if (list) list.push(b);
+      else rows.set(k, [b]);
+    }
+    blocks.forEach((b, i) => {
+      const g = geometry.get(b.wallId)!;
+      const same = rows.get(`${b.wallId}:${b.row}`) ?? [];
+      const below = rows.get(`${b.wallId}:${b.row - 1}`) ?? [];
+      const hasLeft = same.some((o) => o !== b && Math.abs(o.x + o.length - b.x) < 10);
+      const hasBelow = below.some((o) => o.x < b.x + b.length && o.x + o.length > b.x);
+      // закрываем шов слева и снизу; сверху и справа — на 1 мм внутри видимого блока (без мерцания граней)
+      const x0 = hasLeft ? b.x - GAP / 2 - JOINT_FILL : b.x + GAP / 2 + 1;
+      const x1 = b.x + b.length - GAP / 2 - 1;
+      const y0 = hasBelow ? b.y - GAP / 2 - JOINT_FILL : b.y + GAP / 2 + 1;
+      const y1 = b.y + b.height - GAP / 2 - 1;
+      const p = wallPoint(g, (x0 + x1) / 2, (y0 + y1) / 2);
+      pos.set(p.x, p.y, p.z);
+      q.setFromAxisAngle(yAxis, wallRotY(g));
+      scale.set((x1 - x0) * MM, (y1 - y0) * MM, Math.max(b.thickness - 8, 1) * MM);
+      m.compose(pos, q, scale);
+      jm.setMatrixAt(i, m);
+    });
+    jm.count = blocks.length;
+    jm.instanceMatrix.needsUpdate = true;
+    jm.computeBoundingSphere();
+  }, [blocks, geometry, seeThrough]);
 
   useLayoutEffect(() => {
     const mesh = ref.current;
@@ -576,8 +870,10 @@ function Blocks({
       scale.set(Math.max(b.length - GAP, 1) * MM, Math.max(b.height - GAP, 1) * MM, b.thickness * MM);
       m.compose(pos, q, scale);
       mesh.setMatrixAt(i, m);
-      color.set(b.material === 'u' ? U_COLOR : KIND_COLORS[b.kind]);
-      if (b.material === 'u' && b.kind !== 'whole') color.multiplyScalar(0.85);
+      const wallColor = colors.walls?.[b.wallId] ?? DEFAULT_COLORS.whole;
+      const uColor = colors.uBlock ?? DEFAULT_COLORS.uBlock;
+      color.set(b.material === 'u' ? uColor : showCuts && b.kind !== 'whole' ? KIND_COLORS[b.kind] : wallColor);
+      if (b.material === 'u' && b.kind !== 'whole' && showCuts) color.multiplyScalar(0.85);
       if (b.wallId === selectedWallId) color.lerp(SELECT_TINT, 0.4);
       mesh.setColorAt(i, color);
     });
@@ -585,11 +881,18 @@ function Blocks({
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.computeBoundingSphere();
-  }, [blocks, geometry, selectedWallId]);
+  }, [blocks, geometry, selectedWallId, colors, showCuts]);
 
   if (!blocks.length) return null;
 
   return (
+    <>
+    {!seeThrough && (
+      <instancedMesh key={`j${blocks.length}`} ref={jointRef} args={[undefined, undefined, blocks.length]} raycast={() => null}>
+        <boxGeometry args={[1, 1, 1]} />
+        <meshStandardMaterial color="#a8a498" roughness={1} />
+      </instancedMesh>
+    )}
     <instancedMesh
       key={blocks.length}
       ref={ref}
@@ -624,6 +927,7 @@ function Blocks({
         depthWrite={!seeThrough}
       />
     </instancedMesh>
+    </>
   );
 }
 
@@ -641,6 +945,12 @@ function Highlight({ b, g }: { b: PlacedBlock; g: WallGeometry }) {
       <Edges color={ACCENT} />
     </mesh>
   );
+}
+
+/** Сетка земли — чуть темнее фона, чтобы была видна, но не мешала */
+function gridColors(): [string, string] {
+  const dark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+  return dark ? ['#3b414b', '#31363e'] : ['#c3c9cf', '#d5dadf'];
 }
 
 function FitCamera({ bounds, token }: { bounds: Bounds; token: number }) {

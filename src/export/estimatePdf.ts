@@ -3,6 +3,7 @@ import type { BaseCourseResult, BaseCourseSettings } from '../core/baseCourse';
 import type { ProjectEstimate } from '../core/estimate';
 import type { ScreedResult, ScreedSettings } from '../core/screed';
 import type { HeatingResult, HeatingSettings } from '../core/heating';
+import type { ColumnSettings, ColumnsResult } from '../core/columns';
 import type { FormworkResult, FormworkSettings, RingFormworkResult, RingFormworkSettings } from '../core/formwork';
 import type { FoundationResult, FoundationSettings } from '../core/foundation';
 import type { MasonryRebarResult, MasonryRebarSettings } from '../core/masonryRebar';
@@ -27,6 +28,7 @@ export interface EstimateBundle {
   ringFormwork: { settings: RingFormworkSettings; result: RingFormworkResult | null };
   screed?: { settings: ScreedSettings; result: ScreedResult | null };
   heating?: { settings: HeatingSettings; result: HeatingResult; pipeDiameter: number };
+  columns?: { settings: ColumnSettings; result: ColumnsResult; count: number };
 }
 
 const nf = (d: number) => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -118,12 +120,16 @@ export function buildEstimateDoc(b: EstimateBundle): TDocumentDefinitions {
     concrete += mr.lintelConcreteM3;
     concreteParts.push(`перемычки ${n2(mr.lintelConcreteM3)}`);
   }
+  if (b.columns) {
+    concrete += b.columns.result.concreteToBuyM3;
+    concreteParts.push(`колонны ${n2(b.columns.result.concreteToBuyM3)}`);
+  }
   if (concrete > 0) summary.push(['Бетон', n2(concrete), 'м³', concreteParts.join(' + ')]);
   if (f && b.foundation.settings.cushionEnabled) {
     summary.push(['Песчано-щебёночная смесь (подушка)', n1(f.cushionToBuyM3), 'м³', 'с учётом уплотнения']);
   }
   summary.push(
-    ...mergeRebar([sr?.byDiameter, mr?.byDiameter, ring?.byDiameter], b.slabRebar.settings.stockLength),
+    ...mergeRebar([sr?.byDiameter, mr?.byDiameter, ring?.byDiameter, b.columns?.result.byDiameter], b.slabRebar.settings.stockLength),
   );
   if (sr) summary.push(['Проволока вязальная', n1(sr.wireKg), 'кг', 'для сеток плиты']);
   const sc = b.screed?.result;
@@ -174,6 +180,17 @@ export function buildEstimateDoc(b: EstimateBundle): TDocumentDefinitions {
     if (ss.damper) rows.push(['Демпферная лента', n1(sc.damperM), 'м', `${sc.damperRolls} рул. по ${ss.damperRollM} м`]);
     if (ss.heated && ss.mesh) rows.push(['Сетка под трубы', n0(sc.meshCards), 'карт', `${ss.meshLength}×${ss.meshWidth}`]);
     sections.push(section(`Пол: утеплитель и стяжка (пирог ${sc.buildUp} мм)`, rows));
+  }
+
+  if (b.columns) {
+    const { settings: cs, result: cr, count } = b.columns;
+    const rows: Row[] = [
+      ['Бетон', n2(cr.concreteToBuyM3), 'м³', `${count} шт, запас ${cs.concreteReservePct}%`],
+      ...cr.byDiameter.map((d): Row => [`Арматура Ø${d.diameter}`, n0(d.kgToBuy), 'кг', `${n0(d.totalM)} м, ${n0(d.stockBars)} прут.`]),
+      ['Опалубка', n1(cr.formworkM2), 'м²', 'в стене — две стороны'],
+      ...cr.items.map((i): Row => [`  колонна ${i.id}`, n0(i.height), 'мм', i.wallId != null ? `в стене ${i.wallId}` : 'отдельно']),
+    ];
+    sections.push(section(`Колонны (${cs.bars}Ø${cs.barD}, хомуты Ø${cs.stirrupD} через ${cs.stirrupStep})`, rows));
   }
 
   if (b.heating) {
