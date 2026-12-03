@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { cfgKey, readProject, writeProject } from './storage/projects';
 import { DEFAULT_SETTINGS } from './core/catalog';
 import { estimateProject } from './core/estimate';
 import { computeFoundation, DEFAULT_FOUNDATION, type FoundationSettings } from './core/foundation';
 import { computeRebar, DEFAULT_REBAR, type RebarSettings } from './core/rebar';
 import { computeRing, DEFAULT_RING, type RingSettings } from './core/ring';
+import { autoFloorOffset, computeScreed, DEFAULT_SCREED, type ScreedSettings } from './core/screed';
+import { ScreedPanel } from './ui/ScreedPanel';
+import { computeHeating, DEFAULT_HEATING, roomContains, type HeatingSettings } from './core/heating';
+import { HeatingPanel } from './ui/HeatingPanel';
 import { computeBaseCourse, DEFAULT_BASE_COURSE, type BaseCourseSettings } from './core/baseCourse';
 import {
   computeFormwork,
@@ -19,7 +23,7 @@ import { axisLength } from './core/geometry';
 import { findRooms } from './core/rooms';
 import { outsideSides } from './core/wallRoles';
 import { keepOpenings } from './core/edit';
-import { alignToRows, clampOpening, type OpeningLimits } from './core/openings';
+import { alignToRows, clampOpening, halfGridFor, snapToHalves, type OpeningLimits } from './core/openings';
 import { STANDARD_PRESETS } from './core/presets';
 import type {
   BlockSize,
@@ -29,10 +33,12 @@ import type {
   OpeningPreset,
   Point,
   Project,
+  SketchLine,
   SlabArea,
   Wall,
   WallRole,
 } from './core/types';
+import { LinePanel } from './ui/LinePanel';
 import { BlockSelect } from './ui/BlockSelect';
 import { ContextMenu } from './ui/ContextMenu';
 import { FoundationPanel } from './ui/FoundationPanel';
@@ -74,6 +80,8 @@ interface Config {
   baseCourse: BaseCourseSettings;
   formwork: FormworkSettings;
   ringFormwork: RingFormworkSettings;
+  screed: ScreedSettings;
+  heating: HeatingSettings;
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -94,6 +102,8 @@ const DEFAULT_CONFIG: Config = {
   baseCourse: DEFAULT_BASE_COURSE,
   formwork: DEFAULT_FORMWORK,
   ringFormwork: DEFAULT_RING_FORMWORK,
+  screed: DEFAULT_SCREED,
+  heating: DEFAULT_HEATING,
 };
 
 function sampleProject(block: BlockSize): Project {
@@ -128,6 +138,10 @@ const nextId = (items: { id: number }[]) => Math.max(0, ...items.map((i) => i.id
 
 export default function App({ projectId, projectName, projectMenu, onSaved }: AppProps) {
   const [cfg, setCfg] = usePersistentState<Config>(cfgKey(projectId), DEFAULT_CONFIG);
+  const screedCfg = useMemo(() => ({ ...DEFAULT_SCREED, ...cfg.screed }), [cfg.screed]);
+  /** Чистый пол над низом кладки: из пирога пола (стяжка + утеплитель) или вручную */
+  const floorOffset =
+    screedCfg.enabled && screedCfg.autoLift ? autoFloorOffset(screedCfg, cfg.baseCourse) : cfg.floorOffset;
   const [customPresets, setCustomPresets] = usePersistentState<{ list: OpeningPreset[] }>('homebuilder.presets', { list: [] });
   const [activePreset, setActivePreset] = usePersistentState<Record<OpeningKind, string>>('homebuilder.activePreset', {
     window: 'w-1200x1500',
@@ -144,6 +158,29 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
   const [selection, setSelection] = useState<Selection>(null);
   const [tool, setTool] = useState<Tool>('wall');
   const [viewMode, setViewMode] = useState<ViewMode>('split');
+  /** Доля ширины плана в режиме «План + 3D» */
+  const [split, setSplit] = usePersistentState<{ ratio: number }>('homebuilder.split', { ratio: 0.5 });
+  const panesRef = useRef<HTMLDivElement>(null);
+  function startSplitDrag(e: React.PointerEvent<HTMLDivElement>) {
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    const move = (ev: PointerEvent) => {
+      const r = panesRef.current?.getBoundingClientRect();
+      if (!r || r.width <= 0) return;
+      setSplit({ ratio: Math.min(0.85, Math.max(0.15, (ev.clientX - r.left) / r.width)) });
+    };
+    const up = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', up);
+      el.removeEventListener('pointercancel', up);
+      document.body.classList.remove('resizing');
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+    document.body.classList.add('resizing');
+  }
   const [fitToken, setFitToken] = useState(0);
   const [maxRow, setMaxRow] = useState<number | null>(null);
   const [menu, setMenu] = useState<{ sel: NonNullable<Selection>; x: number; y: number } | null>(null);
@@ -196,7 +233,8 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
           walls,
           openings,
           height: cfg.height,
-          floorOffset: cfg.floorOffset,
+          floorOffset: floorOffset,
+          doorBottom: screedCfg.enabled && screedCfg.autoLift ? floorOffset : 0,
           ring: { enabled: cfg.ring.enabled, kind: cfg.ring.kind, height: cfg.ring.height },
         },
         settings,
@@ -207,6 +245,26 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
 
   const roles = useMemo(() => new Map(estimate.walls.map((w) => [w.wallId, w.role])), [estimate.walls]);
   const rooms = useMemo(() => findRooms(walls, estimate.geometry), [walls, estimate.geometry]);
+  const screed = useMemo(() => computeScreed(rooms, screedCfg), [rooms, screedCfg]);
+  const heatingCfg = useMemo(() => ({ ...DEFAULT_HEATING, ...cfg.heating }), [cfg.heating]);
+  const heatingOn = screedCfg.enabled && screedCfg.heated;
+  /** Помещения без тёплого пола */
+  const noHeatIds = useMemo(
+    () => new Set(rooms.filter((r) => (project.noHeating ?? []).some((p) => roomContains(r, p))).map((r) => r.id)),
+    [rooms, project.noHeating],
+  );
+  const heating = useMemo(
+    () => (heatingOn ? computeHeating(rooms.filter((r) => !noHeatIds.has(r.id)), heatingCfg, project.collector) : null),
+    [heatingOn, rooms, noHeatIds, heatingCfg, project.collector],
+  );
+  function setRoomHeated(roomId: number, heated: boolean) {
+    const room = rooms.find((r) => r.id === roomId);
+    if (!room) return;
+    history.set((p) => {
+      const rest = (p.noHeating ?? []).filter((pt) => !roomContains(room, pt));
+      return { ...p, noHeating: heated ? rest : [...rest, room.label] };
+    });
+  }
   const outerSide = useMemo(() => outsideSides(walls, estimate.geometry), [walls, estimate.geometry]);
   const roomsArea = rooms.reduce((a, r) => a + r.areaM2, 0);
   const autoRoleOf = (id: number) => estimate.walls.find((w) => w.wallId === id)?.autoRole ?? 'exterior';
@@ -235,6 +293,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
   ).length;
 
   const slabs = useMemo(() => project.slabs ?? [], [project.slabs]);
+  const lines = useMemo(() => project.lines ?? [], [project.lines]);
   const foundation = useMemo(
     () => computeFoundation(walls, estimate.geometry, cfg.foundation, slabs),
     [walls, estimate.geometry, cfg.foundation, slabs],
@@ -278,6 +337,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
     return l.length ? l : null;
   }, [showMasonryRebar, masonryRebar, showRing, ring]);
   const [slabSeeThrough, setSlabSeeThrough] = useState(false);
+  const [floorSeeThrough, setFloorSeeThrough] = useState(false);
 
   const allPresets = useMemo(() => [...STANDARD_PRESETS, ...customPresets.list], [customPresets]);
   const placeKind: OpeningKind = tool === 'door' ? 'door' : 'window';
@@ -292,15 +352,17 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
   const limitsFor = useCallback(
     (op: Opening): OpeningLimits => {
       const w = walls.find((x) => x.id === op.wallId);
+      const g = estimate.geometry.get(op.wallId);
       return {
         axisLength: w ? axisLength(w) : op.width,
         wallHeight: cfg.height,
-        floorOffset: cfg.floorOffset,
+        floorOffset: floorOffset,
         rowPitch: (w?.block.height ?? 250) + cfg.joint,
         joint: cfg.joint,
+        halfGrid: magnet.on && w && g ? halfGridFor(g, w.block.length, cfg.joint) : undefined,
       };
     },
-    [walls, cfg.height, cfg.floorOffset, cfg.joint],
+    [walls, cfg.height, floorOffset, cfg.joint, magnet.on, estimate.geometry],
   );
 
   // ---- стены
@@ -345,9 +407,27 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
     setMenu(null);
   }
 
+  // ---- линии-эскиз
+  function addLine(a: Point, b: Point) {
+    history.set((p) => ({
+      ...p,
+      lines: [...(p.lines ?? []), { id: nextId(p.lines ?? []), a, b, style: 'dash' as const }],
+    }));
+  }
+  function updateLine(l: SketchLine) {
+    history.set((p) => ({ ...p, lines: (p.lines ?? []).map((x) => (x.id === l.id ? l : x)) }));
+  }
+  function deleteLine(id: number) {
+    history.set((p) => ({ ...p, lines: (p.lines ?? []).filter((x) => x.id !== id) }));
+    setSelection(null);
+    setMenu(null);
+  }
+
   // ---- проёмы
   function addOpening(wallId: number, offset: number) {
     const id = nextId(project.openings);
+    const lim = limitsFor({ wallId } as Opening);
+    if (lim.halfGrid) offset = snapToHalves({ offset } as Opening, 'move', lim.halfGrid).offset;
     const op = clampOpening(
       {
         id,
@@ -396,7 +476,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
       await downloadEstimatePdf({
         projectName,
         height: cfg.height,
-        floorOffset: cfg.floorOffset,
+        floorOffset: floorOffset,
         reservePct: cfg.reservePct,
         glueBagKg: settings.glueBagKg,
         estimate,
@@ -408,6 +488,8 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
         masonryRebar: { settings: cfg.masonryRebar, result: masonryRebar },
         ring: { settings: cfg.ring, result: ring },
         ringFormwork: { settings: cfg.ringFormwork, result: ringFormwork },
+        screed: { settings: screedCfg, result: screed },
+        heating: heating ? { settings: heatingCfg, result: heating, pipeDiameter: screedCfg.pipeDiameter } : undefined,
       });
     } catch (err) {
       console.error(err);
@@ -431,6 +513,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
     if (!selection) return;
     if (selection.kind === 'wall') deleteWall(selection.id);
     else if (selection.kind === 'slab') deleteSlab(selection.id);
+    else if (selection.kind === 'line') deleteLine(selection.id);
     else deleteOpening(selection.id);
   }
 
@@ -458,7 +541,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
         e.preventDefault();
         return;
       }
-      const tools: Record<string, Tool> = { KeyV: 'select', KeyW: 'wall', KeyO: 'window', KeyD: 'door', KeyP: 'slab' };
+      const tools: Record<string, Tool> = { KeyV: 'select', KeyW: 'wall', KeyO: 'window', KeyD: 'door', KeyP: 'slab', KeyL: 'line', KeyR: 'ruler' };
       if (tools[e.code]) setTool(tools[e.code]);
     };
     window.addEventListener('keydown', onKey);
@@ -467,6 +550,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
 
   const menuWall = menu?.sel.kind === 'wall' ? walls.find((w) => w.id === menu.sel.id) : undefined;
   const menuSlab = menu?.sel.kind === 'slab' ? slabs.find((x) => x.id === menu.sel.id) : undefined;
+  const menuLine = menu?.sel.kind === 'line' ? lines.find((x) => x.id === menu.sel.id) : undefined;
   const menuOpening = menu?.sel.kind === 'opening' ? project.openings.find((o) => o.id === menu.sel.id) : undefined;
   const openingData = useMemo(() => new Map(openings.map((o) => [o.id, o])), [openings]);
 
@@ -517,20 +601,52 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
           />
         )}
 
+        <ScreedPanel
+          settings={screedCfg}
+          result={screed}
+          floorOffset={floorOffset}
+          onChange={setC('screed')}
+          seeThrough={floorSeeThrough}
+          onSeeThrough={setFloorSeeThrough}
+        />
+
+        <HeatingPanel
+          settings={heatingCfg}
+          result={heating}
+          pipeDiameter={screedCfg.pipeDiameter}
+          available={heatingOn}
+          onChange={setC('heating')}
+          onPlaceCollector={() => setTool('collector')}
+          onRemoveCollector={() => history.set((p) => ({ ...p, collector: null }))}
+          rooms={rooms.map((r) => ({ id: r.id, areaM2: r.areaM2, heated: !noHeatIds.has(r.id) }))}
+          onRoomHeated={setRoomHeated}
+        />
+
         <Panel id="params" title="Параметры кладки">
           <div className="grid2">
             <NumberField label="Высота кладки" value={cfg.height} onChange={setC('height')} min={50} max={20000} />
-            <NumberField
-              label="Чистый пол выше низа кладки"
-              value={cfg.floorOffset}
-              onChange={setC('floorOffset')}
-              min={0}
-              max={1000}
-            />
+            {screedCfg.enabled && screedCfg.autoLift ? (
+              <label className="field">
+                <span className="field-label">Чистый пол выше низа кладки</span>
+                <span className="field-input">
+                  <input type="number" value={floorOffset} disabled />
+                  <em>мм</em>
+                </span>
+              </label>
+            ) : (
+              <NumberField
+                label="Чистый пол выше низа кладки"
+                value={cfg.floorOffset}
+                onChange={setC('floorOffset')}
+                min={0}
+                max={1000}
+              />
+            )}
           </div>
           <p className="muted small">
-            Стяжка, утеплитель пола и т.п. Окна и двери задаются от чистого пола — поменяете это число, и все проёмы
-            сдвинутся вместе.
+            {screedCfg.enabled && screedCfg.autoLift
+              ? 'Считается сам из панели «Пол: утеплитель и стяжка». Окна и двери задаются от чистого пола.'
+              : 'Стяжка, утеплитель пола и т.п. Окна и двери задаются от чистого пола — поменяете это число, и все проёмы сдвинутся вместе.'}
           </p>
           <BlockSelect label="Блок для новых стен" value={cfg.defaultBlock} onChange={setC('defaultBlock')} />
           <BlockSelect label="Блок для перегородок" value={cfg.partitionBlock} onChange={setC('partitionBlock')} />
@@ -587,6 +703,8 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 ['window', 'Окно', 'O'],
                 ['door', 'Дверь', 'D'],
                 ['slab', 'Плита', 'P'],
+                ['line', 'Линия', 'L'],
+                ['ruler', 'Линейка', 'R'],
               ] as const
             ).map(([t, label, key]) => (
               <button key={t} type="button" className={tool === t ? 'on' : ''} onClick={() => setTool(t)} title={key}>
@@ -644,8 +762,8 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
           <button
             type="button"
             onClick={() => {
-              if (walls.length && confirm('Удалить все стены и проёмы?')) {
-                history.set(() => ({ walls: [], openings: [], slabs: [] }));
+              if ((walls.length || lines.length) && confirm('Удалить все стены, проёмы и линии?')) {
+                history.set(() => ({ walls: [], openings: [], slabs: [], lines: [] }));
                 setSelection(null);
               }
             }}
@@ -677,9 +795,9 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
           </button>
         </div>
 
-        <div className={`panes ${viewMode}`}>
+        <div className={`panes ${viewMode}`} ref={panesRef}>
           {viewMode !== '3d' && (
-            <div className="pane">
+            <div className="pane" style={viewMode === 'split' ? { flex: `0 0 ${split.ratio * 100}%` } : undefined}>
               <PlanEditor
                 walls={walls}
                 openings={openings}
@@ -687,6 +805,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 foundation={foundation}
                 roles={roles}
                 rooms={rooms}
+                noHeating={heatingOn && heatingCfg.enabled ? noHeatIds : null}
                 outerSide={outerSide}
                 selection={selection}
                 tool={tool}
@@ -697,6 +816,14 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 onAddOpening={addOpening}
                 slabs={slabs}
                 onAddSlab={addSlab}
+                lines={lines}
+                onAddLine={addLine}
+                pipes={heating && heatingCfg.showPlan ? heating.loops.map((l) => [l.path, ...l.leads]) : null}
+                collector={heatingOn && heatingCfg.enabled ? (project.collector ?? null) : null}
+                onPlaceCollector={(pt) => {
+                  history.set((p) => ({ ...p, collector: pt }));
+                  setTool('select');
+                }}
                 onWallsPreview={setWallsDraft}
                 onWallsCommit={(ws) => {
                   setWallsDraft(null);
@@ -717,6 +844,14 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
               />
             </div>
           )}
+          {viewMode === 'split' && (
+            <div
+              className="splitter"
+              onPointerDown={startSplitDrag}
+              onDoubleClick={() => setSplit({ ratio: 0.5 })}
+              title="Потяните, чтобы изменить ширину плана и 3D · двойной клик — поровну"
+            />
+          )}
           {viewMode !== 'plan' && (
             <div className="pane pane-3d">
               <Viewer3D
@@ -726,10 +861,48 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 openingData={openingData}
                 foundation={foundation}
                 rebarLines={showRebar && rebar ? rebar.lines : null}
+                pipes={
+                  heating && heatingCfg.show3d
+                    ? {
+                        paths: heating.loops.map((l) => [l.path, ...l.leads]),
+                        y: (screedCfg.insulation ? screedCfg.insulationThickness : 0) + screedCfg.pipeDiameter / 2,
+                      }
+                    : null
+                }
                 slabSeeThrough={slabSeeThrough}
                 masonryLines={wallRebarLines}
                 rings={estimate.rings}
                 baseCourse={baseCourse}
+                floor={
+                  screed
+                    ? {
+                        rects: [
+                          ...rooms.flatMap((r) => r.rects),
+                          // проёмы дверей во внутренних стенах — стяжка проходит насквозь
+                          ...estimate.openings
+                            .filter((o) => o.kind === 'door' && o.rect.y0 < 1 && roles.get(o.wallId) !== 'exterior')
+                            .flatMap((o) => {
+                              const g = estimate.geometry.get(o.wallId);
+                              if (!g) return [];
+                              const n = { x: -g.dir.y, y: g.dir.x };
+                              const t = g.thickness / 2;
+                              const pts = [o.rect.x0, o.rect.x1].flatMap((u) =>
+                                [-t, t].map((v) => ({
+                                  x: g.origin.x + g.dir.x * u + n.x * v,
+                                  y: g.origin.y + g.dir.y * u + n.y * v,
+                                })),
+                              );
+                              const xs = pts.map((q) => q.x);
+                              const ys = pts.map((q) => q.y);
+                              return [{ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) }];
+                            }),
+                        ],
+                        insulation: screedCfg.insulation ? screedCfg.insulationThickness : 0,
+                        screed: screed.thickness,
+                        seeThrough: floorSeeThrough || (!!heating && heatingCfg.show3d),
+                      }
+                    : null
+                }
                 ringHeight={estimate.rings.length ? Math.max(...estimate.rings.map((r) => r.rect.y1)) - cfg.height : 0}
                 height={cfg.height}
                 maxRow={maxRow == null ? null : shownRows}
@@ -793,13 +966,23 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
           />
         </ContextMenu>
       )}
+      {menu && menuLine && (
+        <ContextMenu key={`l${menuLine.id}`} x={menu.x} y={menu.y} onClose={closeMenu}>
+          <LinePanel
+            line={menuLine}
+            onChange={updateLine}
+            onDelete={() => deleteLine(menuLine.id)}
+            onClose={closeMenu}
+          />
+        </ContextMenu>
+      )}
       {menu && menuOpening && (
         <ContextMenu key={`o${menuOpening.id}`} x={menu.x} y={menu.y} onClose={closeMenu}>
           <OpeningPanel
             opening={menuOpening}
             result={estimate.openings.find((o) => o.id === menuOpening.id)}
             presets={allPresets}
-            floorOffset={cfg.floorOffset}
+            floorOffset={floorOffset}
             onChange={updateOpening}
             onAlignRows={() => updateOpening(alignToRows(menuOpening, limitsFor(menuOpening)))}
             onSavePreset={() => savePreset(menuOpening)}

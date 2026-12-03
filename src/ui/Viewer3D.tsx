@@ -8,7 +8,8 @@ import type { BaseCourseResult } from '../core/baseCourse';
 import type { RebarLine } from '../core/rebar';
 import type { WallGeometry } from '../core/geometry';
 import { applyDrag, openingName, type DragMode, type OpeningLimits } from '../core/openings';
-import type { Opening, PieceKind, PlacedBlock } from '../core/types';
+import type { Opening, PieceKind, PlacedBlock, Point } from '../core/types';
+import { PIPE_COLORS } from './PlanEditor';
 
 const MM = 0.001;
 /** Визуальный зазор между блоками, мм — чтобы были видны швы */
@@ -41,6 +42,10 @@ interface Props {
   masonryLines: RebarLine[] | null;
   rings: RingResult[];
   baseCourse: BaseCourseResult | null;
+  /** Пирог пола в комнатах: утеплитель и стяжка от верха плиты, мм */
+  floor: { rects: PlanRect[]; insulation: number; screed: number; seeThrough: boolean } | null;
+  /** Трубы тёплого пола: петли и высота оси трубы над верхом плиты, мм */
+  pipes: { paths: Point[][][]; y: number } | null;
   /** Насколько армопояс выше кладки, мм */
   ringHeight: number;
   height: number;
@@ -120,6 +125,17 @@ export function Viewer3D(props: Props) {
         {foundation && <Slab f={foundation} seeThrough={props.slabSeeThrough || !!props.rebarLines} />}
         {props.rebarLines && <Rebar lines={props.rebarLines} />}
         {props.baseCourse && <BaseLayers bc={props.baseCourse} geometry={geometry} y0={slabTop} />}
+        {props.floor && <FloorLayers floor={props.floor} y0={slabTop} />}
+        {props.pipes &&
+          props.pipes.paths.map((path, i) => (
+            <Rebar
+              key={`pipe${i}`}
+              color={PIPE_COLORS[i % PIPE_COLORS.length]}
+              lines={path.flatMap((part) =>
+                part.slice(1).map((b, k) => ({ a: part[k], b, y: slabTop + props.pipes!.y })),
+              )}
+            />
+          ))}
         <group position={[0, base * MM, 0]}>
         {props.masonryLines && <Rebar lines={props.masonryLines} color="#111111" />}
         <MonolithRings rings={props.rings} geometry={geometry} seeThrough={!!props.masonryLines} />
@@ -193,6 +209,37 @@ export function Viewer3D(props: Props) {
       )}
       <div className="viewer-hint">ЛКМ — вращать · ПКМ (тянуть) — двигать · ПКМ по стене/проёму — параметры · колесо — масштаб</div>
     </div>
+  );
+}
+
+/** Утеплитель и стяжка в комнатах (полупрозрачно, чтобы не закрывать кладку) */
+function FloorLayers({ floor, y0 }: { floor: NonNullable<Props['floor']>; y0: number }) {
+  const st = floor.seeThrough;
+  const layer = (r: PlanRect, yb: number, h: number, color: string, opacity: number, key: string) =>
+    h > 0 ? (
+      <mesh
+        key={key}
+        position={[((r.x0 + r.x1) / 2) * MM, (yb + h / 2) * MM, ((r.y0 + r.y1) / 2) * MM]}
+        scale={[(r.x1 - r.x0) * MM, h * MM, (r.y1 - r.y0) * MM]}
+        raycast={() => null}
+      >
+        <boxGeometry args={[1, 1, 1]} />
+        {/* key — three.js не подхватывает смену transparent на лету */}
+        <meshStandardMaterial
+          key={st ? 't' : 'o'}
+          color={color}
+          roughness={1}
+          transparent={st}
+          opacity={st ? opacity : 1}
+          depthWrite={!st}
+        />
+      </mesh>
+    ) : null;
+  return (
+    <group>
+      {floor.rects.map((r, i) => layer(r, y0, floor.insulation, '#9fc6e8', 0.55, `fi${i}`))}
+      {floor.rects.map((r, i) => layer(r, y0 + floor.insulation, floor.screed, '#6f6c66', 0.8, `fs${i}`))}
+    </group>
   );
 }
 

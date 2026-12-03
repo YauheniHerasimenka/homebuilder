@@ -892,3 +892,155 @@ button.primary:disabled {
   stroke: #d0381c;
   stroke-width: 2;
 }
+
+/* линии-эскиз */
+.sketch-line {
+  stroke: var(--text);
+  stroke-width: 1.5;
+  fill: none;
+  pointer-events: none;
+}
+.sketch.dash .sketch-line {
+  stroke-dasharray: 8 5;
+}
+.sketch.dashdot .sketch-line {
+  stroke-dasharray: 14 4 2 4;
+}
+.sketch-hit {
+  stroke: transparent;
+  stroke-width: 10;
+}
+.sketch:hover .sketch-line,
+.sketch.selected .sketch-line,
+.sketch.preview .sketch-line {
+  stroke: var(--accent);
+}
+.sketch.selected .sketch-line {
+  stroke-width: 2.5;
+}
+.sketch.preview {
+  pointer-events: none;
+}
+
+/* линейка */
+.ruler {
+  pointer-events: none;
+}
+.ruler-line {
+  stroke: #d0381c;
+  stroke-width: 1.5;
+}
+.ruler-legs {
+  fill: none;
+  stroke: #d0381c;
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  opacity: 0.6;
+}
+.ruler-end {
+  fill: #d0381c;
+}
+.ruler-label {
+  font-size: 13px;
+  font-weight: 600;
+  fill: #d0381c;
+  text-anchor: middle;
+  dominant-baseline: middle;
+  paint-order: stroke;
+  stroke: var(--plan-bg);
+  stroke-width: 3px;
+  font-variant-numeric: tabular-nums;
+}
+.ruler-label.sub {
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/* разделитель «План + 3D» */
+.splitter {
+  flex: 0 0 7px;
+  margin: 0 -3px;
+  z-index: 5;
+  cursor: col-resize;
+  position: relative;
+  touch-action: none;
+}
+.splitter::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+  background: var(--border);
+}
+.splitter:hover::after,
+body.resizing .splitter::after {
+  left: 2px;
+  width: 3px;
+  background: var(--accent);
+}
+body.resizing,
+body.resizing * {
+  cursor: col-resize !important;
+  user-select: none;
+}
+.splitter + .pane {
+  border-left: none;
+}
+
+/* тёплый пол */
+.pipe {
+  fill: none;
+  stroke-width: 1.3;
+  opacity: 0.75;
+  pointer-events: none;
+}
+.collector rect,
+.collector-ghost {
+  fill: #e2522f;
+  stroke: #fff;
+  stroke-width: 1.5;
+  pointer-events: none;
+}
+.collector-ghost {
+  opacity: 0.5;
+}
+.collector text {
+  fill: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: middle;
+  pointer-events: none;
+}
+.collector-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.collector-row .wide {
+  flex: 1;
+}
+
+.pipe.lead {
+  stroke-width: 1.6;
+  opacity: 0.9;
+}
+
+.room-num {
+  font-size: 11px;
+  fill: var(--muted);
+  text-anchor: middle;
+  dominant-baseline: middle;
+  paint-order: stroke;
+  stroke: var(--plan-bg);
+  stroke-width: 3px;
+  pointer-events: none;
+}
+.room-heat {
+  margin-top: 10px;
+}
+.room-heat .check-row {
+  margin-top: 4px;
+}

@@ -12,6 +12,9 @@ export interface ProjectInput {
   height: number;
   /** Чистый пол выше низа кладки на, мм */
   floorOffset: number;
+  /** Низ дверей в наружных стенах от низа кладки, мм: 0 — до плиты (по умолчанию), иначе под порогом кладка.
+   *  Во внутренних стенах двери всегда до плиты — через проём проходит стяжка. */
+  doorBottom?: number;
   /** Армопояс поверх кладки */
   ring?: RingGeometrySettings;
 }
@@ -158,10 +161,19 @@ export function estimateProject(p: ProjectInput, s: LayoutSettings): ProjectEsti
     grp.pieceVolume += length * height * block.thickness;
   };
 
+  // Перегородки (без армопояса) доводим до верха армопояса несущих стен
+  const ringWall = p.walls.find((w) => roleMap.get(w.id) !== 'partition');
+  const ringTop =
+    p.ring?.enabled && ringWall
+      ? p.height + s.joint + (p.ring.kind === 'u' ? ringWall.block.height : p.ring.height)
+      : p.height;
+
   for (const w of p.walls) {
     const g = geometry.get(w.id);
     if (!g || g.length < 1) continue;
     const { length: L, height: H, thickness: T } = w.block;
+    /** Высота кладки этой стены */
+    const wallH = roleMap.get(w.id) === 'partition' ? ringTop : p.height;
     const pitchH = H + s.joint;
 
     /** Кладка ряда: в углах с перевязкой ряд начинается целым блоком от угла, иначе — смещение рядов */
@@ -178,7 +190,7 @@ export function estimateProject(p: ProjectInput, s: LayoutSettings): ProjectEsti
     // Проёмы этой стены
     const opRects: { op: Opening; rect: Rect }[] = [];
     for (const op of p.openings.filter((o) => o.wallId === w.id)) {
-      const raw = openingRect(op, g, p.floorOffset);
+      const raw = openingRect(op, g, p.floorOffset, roleMap.get(w.id) === 'exterior' ? (p.doorBottom ?? 0) : 0);
       if (raw.x0 < -EPS || raw.x1 > g.length + EPS) {
         warnings.push(`${openingName(op)} выходит за кладку стены ${w.id} (заходит в угол или примыкание).`);
       }
@@ -186,7 +198,7 @@ export function estimateProject(p: ProjectInput, s: LayoutSettings): ProjectEsti
         x0: Math.max(0, raw.x0),
         x1: Math.min(g.length, raw.x1),
         y0: Math.max(0, raw.y0),
-        y1: Math.min(p.height, raw.y1),
+        y1: Math.min(wallH, raw.y1),
       };
       if (rect.x1 - rect.x0 > EPS && rect.y1 - rect.y0 > EPS) opRects.push({ op, rect });
     }
@@ -202,7 +214,7 @@ export function estimateProject(p: ProjectInput, s: LayoutSettings): ProjectEsti
     const lintels: Rect[] = [];
     for (const { op, rect } of opRects) {
       let lintel: Rect | null = null;
-      if (rect.y1 >= p.height - EPS) {
+      if (rect.y1 >= wallH - EPS) {
         warnings.push(`${openingName(op)} доходит до верха стены — перемычкой будет армопояс.`);
       } else {
         const lx0 = rect.x0 - s.lintelBearing;
@@ -210,7 +222,7 @@ export function estimateProject(p: ProjectInput, s: LayoutSettings): ProjectEsti
         if (lx0 < -EPS || lx1 > g.length + EPS) {
           warnings.push(`${openingName(op)}: опирание перемычки меньше ${s.lintelBearing} мм — проём близко к краю стены.`);
         }
-        lintel = { x0: Math.max(0, lx0), x1: Math.min(g.length, lx1), y0: rect.y1, y1: Math.min(rect.y1 + H, p.height) };
+        lintel = { x0: Math.max(0, lx0), x1: Math.min(g.length, lx1), y0: rect.y1, y1: Math.min(rect.y1 + H, wallH) };
         if (lintel.y1 - lintel.y0 < H - EPS) {
           warnings.push(`${openingName(op)}: над проёмом меньше ряда до верха стены — перемычка подрезана по высоте.`);
         }
@@ -222,7 +234,7 @@ export function estimateProject(p: ProjectInput, s: LayoutSettings): ProjectEsti
     for (const rect of mergedLintels) lintelsOut.push({ wallId: w.id, rect });
 
     const layout = layoutWall(
-      { length: g.length, height: p.height, block: w.block },
+      { length: g.length, height: wallH, block: w.block },
       s,
       [...opRects.map((o) => o.rect), ...mergedLintels],
       spanOf,

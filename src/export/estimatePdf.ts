@@ -1,6 +1,8 @@
 import type { Content, TableCell, TDocumentDefinitions } from 'pdfmake/interfaces';
 import type { BaseCourseResult, BaseCourseSettings } from '../core/baseCourse';
 import type { ProjectEstimate } from '../core/estimate';
+import type { ScreedResult, ScreedSettings } from '../core/screed';
+import type { HeatingResult, HeatingSettings } from '../core/heating';
 import type { FormworkResult, FormworkSettings, RingFormworkResult, RingFormworkSettings } from '../core/formwork';
 import type { FoundationResult, FoundationSettings } from '../core/foundation';
 import type { MasonryRebarResult, MasonryRebarSettings } from '../core/masonryRebar';
@@ -23,6 +25,8 @@ export interface EstimateBundle {
   masonryRebar: { settings: MasonryRebarSettings; result: MasonryRebarResult | null };
   ring: { settings: RingSettings; result: RingCalc | null };
   ringFormwork: { settings: RingFormworkSettings; result: RingFormworkResult | null };
+  screed?: { settings: ScreedSettings; result: ScreedResult | null };
+  heating?: { settings: HeatingSettings; result: HeatingResult; pipeDiameter: number };
 }
 
 const nf = (d: number) => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -122,6 +126,17 @@ export function buildEstimateDoc(b: EstimateBundle): TDocumentDefinitions {
     ...mergeRebar([sr?.byDiameter, mr?.byDiameter, ring?.byDiameter], b.slabRebar.settings.stockLength),
   );
   if (sr) summary.push(['Проволока вязальная', n1(sr.wireKg), 'кг', 'для сеток плиты']);
+  const sc = b.screed?.result;
+  const ss = b.screed?.settings;
+  if (sc && ss) {
+    summary.push(['ЦПС М300 для стяжки', n0(sc.bags), 'меш.', `${n0(sc.mixKg)} кг, ${n2(sc.volumeToBuyM3)} м³`]);
+    if (b.heating) {
+      const h = b.heating;
+      summary.push([`Труба тёплого пола Ø${h.pipeDiameter}`, n0(h.result.totalM), 'м', `${h.result.coils} бухт. по ${h.settings.coilM} м`]);
+      summary.push(['Коллектор тёплого пола', '1', 'шт', `на ${h.result.outputs} вых.`]);
+    }
+    if (ss.insulation) summary.push([`Утеплитель пола ${ss.insulationThickness} мм`, n0(sc.insulationSheets), 'л.', `${ss.sheetLength}×${ss.sheetWidth}, ${n2(sc.insulationM3)} м³`]);
+  }
   const lumber = (fw?.lumberM3 ?? 0) + (rfw?.lumberM3 ?? 0);
   if (lumber > 0) summary.push(['Пиломатериал (доска + брусок)', n2(lumber), 'м³', 'опалубка']);
   const sheets = (fw?.sheets ?? 0) + (rfw?.sheets ?? 0);
@@ -146,6 +161,31 @@ export function buildEstimateDoc(b: EstimateBundle): TDocumentDefinitions {
     const rows: Row[] = b.rooms.map((r): Row => [`Помещение ${r.id}`, n1(r.areaM2), 'м²', '']);
     rows.push(['Итого площадь комнат', n1(total), 'м²', 'по внутренним граням стен']);
     sections.push(section('Помещения', rows));
+  }
+
+  if (sc && ss) {
+    const rows: Row[] = [
+      ['Стяжка', n2(sc.volumeToBuyM3), 'м³', `${n1(sc.areaM2)} м², слой ${sc.thickness} мм${ss.heated ? ` (труба Ø${ss.pipeDiameter} + ${ss.coverAbovePipe} мм)` : ''}, запас ${ss.reservePct}%`],
+      ['ЦПС М300, сухая смесь', n0(sc.bags), 'меш.', `${n0(sc.mixKg)} кг, мешок ${ss.bagKg} кг`],
+      ['Фиброволокно', n1(sc.fiberKg), 'кг', ''],
+    ];
+    if (ss.insulation) rows.push([`Утеплитель ${ss.insulationThickness} мм`, n0(sc.insulationSheets), 'л.', `${n1(sc.insulationM2)} м², ${n2(sc.insulationM3)} м³`]);
+    if (ss.film) rows.push(['Плёнка 200 мкм', n1(sc.filmM2), 'м²', 'с нахлёстами и заводом на стены']);
+    if (ss.damper) rows.push(['Демпферная лента', n1(sc.damperM), 'м', `${sc.damperRolls} рул. по ${ss.damperRollM} м`]);
+    if (ss.heated && ss.mesh) rows.push(['Сетка под трубы', n0(sc.meshCards), 'карт', `${ss.meshLength}×${ss.meshWidth}`]);
+    sections.push(section(`Пол: утеплитель и стяжка (пирог ${sc.buildUp} мм)`, rows));
+  }
+
+  if (b.heating) {
+    const { settings: hs, result: hr, pipeDiameter } = b.heating;
+    const rows: Row[] = [
+      [`Труба Ø${pipeDiameter}`, n0(hr.totalM), 'м', `${hr.coils} бухт. по ${hs.coilM} м, шаг ${hs.step} мм`],
+      ...hr.loops.map((l): Row => [`  петля ${l.n} (пом. ${l.roomId})`, n1(l.totalM), 'м', `подводка ${n1(l.leadM)} м`]),
+      ['Коллектор', '1', 'шт', `на ${hr.outputs} вых.`],
+      [`Евроконусы Ø${pipeDiameter}`, n0(hr.euroconus), 'шт', ''],
+      ['Крепёж трубы к сетке', n0(hr.clips), 'шт', `через ${hs.clipStep} мм`],
+    ];
+    sections.push(section('Тёплый пол — трубы', rows));
   }
 
   if (f) {

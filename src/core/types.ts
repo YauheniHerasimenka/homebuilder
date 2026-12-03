@@ -67,10 +67,25 @@ export interface SlabArea {
   y1: number;
 }
 
+export type SketchStyle = 'dash' | 'dashdot' | 'solid';
+
+/** Линия-эскиз на плане (разметка «что куда»), в расчёт не входит */
+export interface SketchLine {
+  id: number;
+  a: Point;
+  b: Point;
+  style: SketchStyle;
+}
+
 export interface Project {
   walls: Wall[];
   openings: Opening[];
   slabs?: SlabArea[];
+  lines?: SketchLine[];
+  /** Коллектор тёплого пола на плане */
+  collector?: Point | null;
+  /** Помещения без тёплого пола — по точке внутри помещения (номера комнат пересчитываются) */
+  noHeating?: Point[];
 }
 
 export interface WallInput {

@@ -3,11 +3,12 @@ import type { FoundationResult } from '../core/foundation';
 import type { Room } from '../core/rooms';
 import { moveWall, shortestWall, stretchWall } from '../core/edit';
 import { halvesFor, halvesLabel, magnetAxisLength, type MagnetBlock } from '../core/magnet';
+import { halfGridFor, snapToHalves } from '../core/openings';
 import { axisLength, dist, orientation, samePoint, wallCorners, type WallGeometry } from '../core/geometry';
-import type { Opening, OpeningKind, Point, SlabArea, Wall, WallRole } from '../core/types';
+import type { Opening, OpeningKind, Point, SketchLine, SlabArea, Wall, WallRole } from '../core/types';
 
-export type Tool = 'select' | 'wall' | 'window' | 'door' | 'slab';
-export type Selection = { kind: 'wall' | 'opening' | 'slab'; id: number } | null;
+export type Tool = 'select' | 'wall' | 'window' | 'door' | 'slab' | 'line' | 'ruler' | 'collector';
+export type Selection = { kind: 'wall' | 'opening' | 'slab' | 'line'; id: number } | null;
 
 interface Props {
   walls: Wall[];
@@ -18,6 +19,8 @@ interface Props {
   /** С какой стороны стены улица (+1/−1), 0 — внутренняя стена */
   outerSide: Map<number, number>;
   rooms: Room[];
+  /** Помещения без тёплого пола (null — тёплый пол не считается, номера не показываем) */
+  noHeating: Set<number> | null;
   selection: Selection;
   tool: Tool;
   newWallThickness: number;
@@ -29,6 +32,13 @@ interface Props {
   /** Дополнительные участки плиты */
   slabs: SlabArea[];
   onAddSlab: (r: Omit<SlabArea, 'id'>) => void;
+  /** Линии-эскиз */
+  lines: SketchLine[];
+  onAddLine: (a: Point, b: Point) => void;
+  /** Трубы тёплого пола (петли змейкой) и коллектор */
+  pipes: Point[][][] | null;
+  collector: Point | null;
+  onPlaceCollector: (p: Point) => void;
   onSelect: (sel: Selection) => void;
   onMenu: (sel: NonNullable<Selection>, clientX: number, clientY: number) => void;
   /** Перетаскивание стен: предпросмотр и итог (в историю — только итог) */
@@ -59,6 +69,8 @@ const SNAP_PX = 12;
 
 function hitTarget(target: EventTarget | null): NonNullable<Selection> | null {
   const el = target as Element | null;
+  const ln = el?.closest('[data-line]');
+  if (ln) return { kind: 'line', id: Number(ln.getAttribute('data-line')) };
   const op = el?.closest('[data-opening]');
   if (op) return { kind: 'opening', id: Number(op.getAttribute('data-opening')) };
   const w = el?.closest('[data-wall]');
@@ -79,6 +91,10 @@ export function PlanEditor(props: Props) {
   /** Инструмент «Плита»: первый угол и текущая точка */
   const [slabStart, setSlabStart] = useState<Point | null>(null);
   const [slabCursor, setSlabCursor] = useState<Point | null>(null);
+  /** Линейка и линии: точка под курсором, начало линии, текущий замер */
+  const [aux, setAux] = useState<Snap | null>(null);
+  const [lineStart, setLineStart] = useState<Point | null>(null);
+  const [ruler, setRuler] = useState<{ a: Point; b: Point | null } | null>(null);
   const [typed, setTyped] = useState('');
   const [panning, setPanning] = useState(false);
   const panRef = useRef<{ x: number; y: number } | null>(null);
@@ -151,6 +167,9 @@ export function PlanEditor(props: Props) {
     setPlace(null);
     setSlabStart(null);
     setSlabCursor(null);
+    setAux(null);
+    setLineStart(null);
+    setRuler(null);
   }, [tool]);
 
   const S = (p: Point) => ({ x: p.x * view.scale + view.ox, y: p.y * view.scale + view.oy });
@@ -198,6 +217,13 @@ export function PlanEditor(props: Props) {
 
       if (tool === 'slab' && slabStart && e.key === 'Escape') {
         setSlabStart(null);
+        e.preventDefault();
+        return;
+      }
+
+      if (e.key === 'Escape' && ((tool === 'line' && lineStart) || (tool === 'ruler' && ruler))) {
+        setLineStart(null);
+        setRuler(null);
         e.preventDefault();
         return;
       }
@@ -301,6 +327,23 @@ export function PlanEditor(props: Props) {
       }
       return;
     }
+    if (tool === 'collector') {
+      props.onPlaceCollector(auxSnap(toWorld(e), null, true).pt);
+      return;
+    }
+    if (tool === 'ruler' || tool === 'line') {
+      const s = auxSnap(toWorld(e), auxAnchor(), e.shiftKey);
+      setAux(s);
+      if (tool === 'ruler') {
+        setRuler(ruler && !ruler.b ? { a: ruler.a, b: s.pt } : { a: s.pt, b: null });
+      } else if (!lineStart) {
+        setLineStart(s.pt);
+      } else if (!samePoint(s.pt, lineStart)) {
+        props.onAddLine(lineStart, s.pt);
+        setLineStart(s.pt);
+      }
+      return;
+    }
     const s = computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale, props.magnet);
     setSnap(s);
     if (!chain) {
@@ -347,6 +390,88 @@ export function PlanEditor(props: Props) {
     if (tool === 'wall') setSnap(computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale, props.magnet));
     if (tool === 'window' || tool === 'door') setPlace(findPlacement(toWorld(e), walls, placeWidth, view.scale));
     if (tool === 'slab') setSlabCursor(slabSnap(toWorld(e)));
+    if (tool === 'ruler' || tool === 'line' || tool === 'collector') setAux(auxSnap(toWorld(e), auxAnchor(), e.shiftKey));
+  }
+
+  /** От какой точки ведём линию/замер (для ортогональности) */
+  function auxAnchor(): Point | null {
+    if (tool === 'line') return lineStart;
+    return ruler && !ruler.b ? ruler.a : null;
+  }
+
+  /**
+   * Прилипание для линейки и линий: к точкам (концы и углы стен, края плит, концы линий),
+   * затем к граням; от начальной точки — по горизонтали/вертикали (Shift — под любым углом).
+   */
+  function auxSnap(raw: Point, start: Point | null, free: boolean): Snap {
+    const tol = SNAP_PX / view.scale;
+    const geo = [...geometry.values()];
+    const pts: Point[] = [
+      ...walls.flatMap((w) => [w.a, w.b]),
+      ...geo.flatMap((g) => wallCorners(g)),
+      ...(props.foundation?.outline.flat() ?? []),
+      ...props.slabs.flatMap((r) => [
+        { x: r.x0, y: r.y0 },
+        { x: r.x1, y: r.y0 },
+        { x: r.x1, y: r.y1 },
+        { x: r.x0, y: r.y1 },
+      ]),
+      ...props.lines.flatMap((l) => [l.a, l.b]),
+    ];
+    let best: Point | null = null;
+    let d = tol;
+    for (const p of pts) {
+      const k = dist(p, raw);
+      if (k < d) {
+        d = k;
+        best = p;
+      }
+    }
+    if (best) return { pt: best, kind: 'endpoint' };
+
+    const segs: [Point, Point][] = [
+      ...geo.flatMap((g) => {
+        const c = wallCorners(g);
+        return c.map((p, i) => [p, c[(i + 1) % c.length]] as [Point, Point]);
+      }),
+      ...(props.foundation?.outline ?? []),
+      ...props.lines.map((l) => [l.a, l.b] as [Point, Point]),
+    ];
+    const step = niceStep(8 / view.scale);
+    if (start && !free) {
+      const horiz = Math.abs(raw.x - start.x) >= Math.abs(raw.y - start.y);
+      const c = horiz ? start.y : start.x;
+      const along = horiz ? raw.x : raw.y;
+      const s0 = horiz ? start.x : start.y;
+      let v = s0 + Math.round((along - s0) / step) * step;
+      let kind: SnapKind = 'grid';
+      let dd = tol;
+      for (const [p, q] of segs) {
+        const p1 = horiz ? p.y : p.x;
+        const q1 = horiz ? q.y : q.x;
+        if (p1 === q1 || (p1 - c) * (q1 - c) > 0) continue;
+        const t = (c - p1) / (q1 - p1);
+        const x = horiz ? p.x + (q.x - p.x) * t : p.y + (q.y - p.y) * t;
+        if (Math.abs(x - along) < dd) {
+          dd = Math.abs(x - along);
+          v = x;
+          kind = 'axis';
+        }
+      }
+      return { pt: horiz ? { x: v, y: start.y } : { x: start.x, y: v }, kind };
+    }
+    let edge: Point | null = null;
+    d = tol;
+    for (const [p, q] of segs) {
+      const c = closestOnSegment(p, q, raw);
+      const k = dist(c, raw);
+      if (k < d) {
+        d = k;
+        edge = c;
+      }
+    }
+    if (edge) return { pt: edge, kind: 'axis' };
+    return { pt: { x: Math.round(raw.x / step) * step, y: Math.round(raw.y / step) * step }, kind: 'grid' };
   }
 
   /** Прилипание угла плиты: по x и y отдельно к краям плиты/концам стен, иначе — к сетке. */
@@ -427,7 +552,13 @@ export function PlanEditor(props: Props) {
     } else if (drag.kind === 'opening' && drag.opening) {
       const step = Math.max(10, niceStep(6 / view.scale));
       const raw = drag.opening.offset + dot(delta, dir);
-      const offset = Math.min(Math.max(Math.round(raw / step) * step, 0), Math.max(0, len - drag.opening.width));
+      const g = geometry.get(w.id);
+      // магнит: шаг — половина блока от начала раскладки ряда
+      const snapped =
+        props.magnet && g
+          ? snapToHalves({ ...drag.opening, offset: raw }, 'move', halfGridFor(g, w.block.length, props.magnet.joint)).offset
+          : Math.round(raw / step) * step;
+      const offset = Math.min(Math.max(snapped, 0), Math.max(0, len - drag.opening.width));
       drag.lastOpening = { ...drag.opening, offset };
       props.onOpeningPreview(drag.lastOpening);
     }
@@ -486,7 +617,10 @@ export function PlanEditor(props: Props) {
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
       onPointerLeave={() => setPlace(null)}
-      onDoubleClick={endChain}
+      onDoubleClick={() => {
+        endChain();
+        setLineStart(null);
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         if (chain) {
@@ -495,6 +629,11 @@ export function PlanEditor(props: Props) {
         }
         if (slabStart) {
           setSlabStart(null);
+          return;
+        }
+        if (lineStart || ruler) {
+          setLineStart(null);
+          setRuler(null);
           return;
         }
         const hit = hitTarget(e.target);
@@ -584,6 +723,57 @@ export function PlanEditor(props: Props) {
           const sel = selection?.kind === 'opening' && selection.id === op.id;
           return <OpeningSymbol key={`op${op.id}`} op={op} wall={w} S={S} scale={view.scale} selected={sel} />;
         })}
+
+        {props.pipes?.map((parts, i) =>
+          parts.map((path, k) => (
+            <polyline
+              key={`pipe${i}-${k}`}
+              points={path.map((q) => S(q)).map((q) => `${q.x},${q.y}`).join(' ')}
+              className={k === 0 ? 'pipe' : 'pipe lead'}
+              style={{ stroke: PIPE_COLORS[i % PIPE_COLORS.length] }}
+            />
+          )),
+        )}
+        {props.collector && (
+          <g className="collector">
+            <rect x={S(props.collector).x - 9} y={S(props.collector).y - 9} width={18} height={18} rx={3} />
+            <text x={S(props.collector).x} y={S(props.collector).y + 1}>
+              К
+            </text>
+          </g>
+        )}
+
+        {props.lines.map((l) => {
+          const a = S(l.a);
+          const b = S(l.b);
+          const sel = selection?.kind === 'line' && selection.id === l.id;
+          return (
+            <g key={`ln${l.id}`} data-line={l.id} className={`sketch ${l.style}${sel ? ' selected' : ''}`}>
+              <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} className="sketch-hit" />
+              <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} className="sketch-line" />
+            </g>
+          );
+        })}
+        {selection?.kind === 'line' &&
+          (() => {
+            const l = props.lines.find((x) => x.id === selection.id);
+            return l ? (
+              <Dimension a={S(l.a)} b={S(l.b)} offset={14} text={String(Math.round(dist(l.a, l.b)))} muted={false} accent />
+            ) : null;
+          })()}
+        {tool === 'line' && lineStart && aux && !samePoint(lineStart, aux.pt) && (
+          <g className="sketch dash preview">
+            <line x1={S(lineStart).x} y1={S(lineStart).y} x2={S(aux.pt).x} y2={S(aux.pt).y} className="sketch-line" />
+            <Dimension
+              a={S(lineStart)}
+              b={S(aux.pt)}
+              offset={14}
+              text={String(Math.round(dist(lineStart, aux.pt)))}
+              muted={false}
+              accent
+            />
+          </g>
+        )}
 
         {walls.map((w) => {
           // размер по оси: у наружных стен — снаружи; у внутренних — только у выбранной
@@ -690,14 +880,27 @@ export function PlanEditor(props: Props) {
         {props.rooms.map((room) => {
           const p = S(room.label);
           return (
-            <text key={`rl${room.id}`} x={p.x} y={p.y} className="room-label">
-              {room.areaM2.toLocaleString('ru-RU', { maximumFractionDigits: 1, minimumFractionDigits: 1 })} м²
-            </text>
+            <g key={`rl${room.id}`}>
+              {props.noHeating && (
+                <text x={p.x} y={p.y - 15} className="room-num">
+                  Пом. {room.id}
+                  {props.noHeating.has(room.id) ? ' · без тёплого пола' : ''}
+                </text>
+              )}
+              <text x={p.x} y={p.y} className="room-label">
+                {room.areaM2.toLocaleString('ru-RU', { maximumFractionDigits: 1, minimumFractionDigits: 1 })} м²
+              </text>
+            </g>
           );
         })}
 
         {chain && <circle cx={S(chain.start).x} cy={S(chain.start).y} r={4} className="chain-start" />}
         {tool === 'wall' && snap && !typed && <SnapMarker p={S(snap.pt)} kind={snap.kind} />}
+        {tool === 'ruler' && ruler && (ruler.b ?? aux?.pt) && <RulerView a={ruler.a} b={(ruler.b ?? aux?.pt)!} S={S} />}
+        {(tool === 'ruler' || tool === 'line') && aux && <SnapMarker p={S(aux.pt)} kind={aux.kind} />}
+        {tool === 'collector' && aux && (
+          <rect x={S(aux.pt).x - 9} y={S(aux.pt).y - 9} width={18} height={18} rx={3} className="collector-ghost" />
+        )}
       </svg>
 
       {props.rooms.length > 0 && (
@@ -712,7 +915,9 @@ export function PlanEditor(props: Props) {
           · {props.rooms.length} пом.
         </div>
       )}
-      <div className="plan-hint">{hint(tool, !!chain)}</div>
+      <div className="plan-hint">
+        {hint(tool, tool === 'line' ? !!lineStart : tool === 'ruler' ? !!ruler && !ruler.b : !!chain)}
+      </div>
     </div>
   );
 }
@@ -740,7 +945,58 @@ function SlabPreview({ a, b, S }: { a: Point; b: Point; S: (p: Point) => Point }
   );
 }
 
+/** Цвета петель тёплого пола */
+export const PIPE_COLORS = ['#e2522f', '#d9822b', '#c23b8a', '#7a5af0', '#2f9e8f', '#b8862f'];
+
+function closestOnSegment(p: Point, q: Point, r: Point): Point {
+  const dx = q.x - p.x;
+  const dy = q.y - p.y;
+  const l = dx * dx + dy * dy || 1;
+  const t = Math.max(0, Math.min(1, ((r.x - p.x) * dx + (r.y - p.y) * dy) / l));
+  return { x: p.x + dx * t, y: p.y + dy * t };
+}
+
+/** Замер линейкой: отрезок, длина, а для наклонного — ещё катеты */
+function RulerView({ a, b, S }: { a: Point; b: Point; S: (p: Point) => Point }) {
+  const len = dist(a, b);
+  if (len < 1) return null;
+  const pa = S(a);
+  const pb = S(b);
+  const dx = Math.abs(b.x - a.x);
+  const dy = Math.abs(b.y - a.y);
+  const diag = dx > 1 && dy > 1;
+  const mx = (pa.x + pb.x) / 2;
+  const my = (pa.y + pb.y) / 2;
+  return (
+    <g className="ruler">
+      {diag && <path d={`M${pa.x},${pa.y}L${pb.x},${pa.y}L${pb.x},${pb.y}`} className="ruler-legs" />}
+      <line x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y} className="ruler-line" />
+      <circle cx={pa.x} cy={pa.y} r={3} className="ruler-end" />
+      <circle cx={pb.x} cy={pb.y} r={3} className="ruler-end" />
+      <text x={mx} y={my - 12} className="ruler-label">
+        {Math.round(len)} мм
+      </text>
+      {diag && (
+        <text x={mx} y={my + 12} className="ruler-label sub">
+          ↔ {Math.round(dx)} · ↕ {Math.round(dy)}
+        </text>
+      )}
+    </g>
+  );
+}
+
 function hint(tool: Tool, drawing: boolean) {
+  if (tool === 'collector') return 'Клик — поставить коллектор тёплого пола (подводка к петлям считается от него)';
+  if (tool === 'ruler') {
+    return drawing
+      ? 'Клик — вторая точка · Shift — под любым углом · Esc / ПКМ — убрать замер'
+      : 'Клик — начало замера · прилипает к углам и граням стен, плиты, линий · Shift — под любым углом';
+  }
+  if (tool === 'line') {
+    return drawing
+      ? 'Клик — следующая точка · Shift — под любым углом · Esc / ПКМ / двойной клик — закончить'
+      : 'Клик — начать линию (разметка для себя, в расчёт не входит) · ПКМ по линии в «Выборе» — вид, длина, удалить';
+  }
   if (tool === 'slab') {
     return 'Клик — первый угол плиты, второй клик — противоположный угол · прилипает к краю плиты и стенам · Esc / ПКМ — отмена';
   }
