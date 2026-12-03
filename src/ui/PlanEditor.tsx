@@ -7,8 +7,8 @@ import { halfGridFor, snapToHalves } from '../core/openings';
 import { axisLength, dist, orientation, samePoint, wallCorners, type WallGeometry } from '../core/geometry';
 import type { Column, Opening, OpeningKind, Point, SketchLine, SlabArea, Wall, WallRole } from '../core/types';
 
-export type Tool = 'select' | 'wall' | 'window' | 'door' | 'slab' | 'line' | 'ruler' | 'collector' | 'column';
-export type Selection = { kind: 'wall' | 'opening' | 'slab' | 'line' | 'column'; id: number } | null;
+export type Tool = 'select' | 'wall' | 'window' | 'door' | 'slab' | 'line' | 'ruler' | 'collector' | 'column' | 'mauerlat';
+export type Selection = { kind: 'wall' | 'opening' | 'slab' | 'line' | 'column' | 'mauerlat'; id: number } | null;
 
 interface Props {
   walls: Wall[];
@@ -37,6 +37,9 @@ interface Props {
   onAddLine: (a: Point, b: Point) => void;
   columns: Column[];
   onAddColumn: (p: Point) => void;
+  /** Мауэрлат: полоса по периметру (показываем при рисовании), ручные отрезки, ширина */
+  mauerlat: { band: { x0: number; y0: number; x1: number; y1: number }[]; segs: { id: number; a: Point; b: Point }[]; width: number } | null;
+  onAddMauerlat: (a: Point, b: Point) => void;
   /** Перетаскивание колонны: commit=false — предпросмотр */
   onColumnMove: (id: number, p: Point, commit: boolean) => void;
   /** Трубы тёплого пола (петли змейкой) и коллектор */
@@ -73,6 +76,8 @@ const SNAP_PX = 12;
 
 function hitTarget(target: EventTarget | null): NonNullable<Selection> | null {
   const el = target as Element | null;
+  const ml = el?.closest('[data-mauerlat]');
+  if (ml) return { kind: 'mauerlat', id: Number(ml.getAttribute('data-mauerlat')) };
   const col = el?.closest('[data-column]');
   if (col) return { kind: 'column', id: Number(col.getAttribute('data-column')) };
   const ln = el?.closest('[data-line]');
@@ -230,7 +235,7 @@ export function PlanEditor(props: Props) {
         return;
       }
 
-      if (e.key === 'Escape' && ((tool === 'line' && lineStart) || (tool === 'ruler' && ruler))) {
+      if (e.key === 'Escape' && (((tool === 'line' || tool === 'mauerlat') && lineStart) || (tool === 'ruler' && ruler))) {
         setLineStart(null);
         setRuler(null);
         e.preventDefault();
@@ -368,6 +373,16 @@ export function PlanEditor(props: Props) {
       }
       return;
     }
+    if (tool === 'mauerlat') {
+      const s = auxSnap(toWorld(e), lineStart, e.shiftKey);
+      setAux(s);
+      if (!lineStart) setLineStart(s.pt);
+      else if (!samePoint(s.pt, lineStart)) {
+        props.onAddMauerlat(lineStart, s.pt);
+        setLineStart(s.pt);
+      }
+      return;
+    }
     const s = computeSnap(toWorld(e), walls, chain?.start ?? null, view.scale, props.magnet);
     setSnap(s);
     if (!chain) {
@@ -415,12 +430,13 @@ export function PlanEditor(props: Props) {
     if (tool === 'column') setSnap(computeSnap(toWorld(e), walls, null, view.scale));
     if (tool === 'window' || tool === 'door') setPlace(findPlacement(toWorld(e), walls, placeWidth, view.scale));
     if (tool === 'slab') setSlabCursor(slabSnap(toWorld(e)));
-    if (tool === 'ruler' || tool === 'line' || tool === 'collector') setAux(auxSnap(toWorld(e), auxAnchor(), e.shiftKey));
+    if (tool === 'ruler' || tool === 'line' || tool === 'collector' || tool === 'mauerlat')
+      setAux(auxSnap(toWorld(e), auxAnchor(), e.shiftKey));
   }
 
   /** От какой точки ведём линию/замер (для ортогональности) */
   function auxAnchor(): Point | null {
-    if (tool === 'line') return lineStart;
+    if (tool === 'line' || tool === 'mauerlat') return lineStart;
     return ruler && !ruler.b ? ruler.a : null;
   }
 
@@ -442,6 +458,8 @@ export function PlanEditor(props: Props) {
         { x: r.x0, y: r.y1 },
       ]),
       ...props.lines.flatMap((l) => [l.a, l.b]),
+      ...props.columns.map((c) => ({ x: c.x, y: c.y })),
+      ...(props.mauerlat?.segs.flatMap((g) => [g.a, g.b]) ?? []),
     ];
     let best: Point | null = null;
     let d = tol;
@@ -461,6 +479,14 @@ export function PlanEditor(props: Props) {
       }),
       ...(props.foundation?.outline ?? []),
       ...props.lines.map((l) => [l.a, l.b] as [Point, Point]),
+      // ось мауэрлата по периметру — чтобы ручной отрезок начинался от неё
+      ...(tool === 'mauerlat' && props.mauerlat
+        ? props.mauerlat.band.flatMap((r): [Point, Point][] =>
+            r.x1 - r.x0 >= r.y1 - r.y0
+              ? [[{ x: r.x0, y: (r.y0 + r.y1) / 2 }, { x: r.x1, y: (r.y0 + r.y1) / 2 }]]
+              : [[{ x: (r.x0 + r.x1) / 2, y: r.y0 }, { x: (r.x0 + r.x1) / 2, y: r.y1 }]],
+          )
+        : []),
     ];
     const step = niceStep(8 / view.scale);
     if (start && !free) {
@@ -757,6 +783,48 @@ export function PlanEditor(props: Props) {
           return <OpeningSymbol key={`op${op.id}`} op={op} wall={w} S={S} scale={view.scale} selected={sel} />;
         })}
 
+        {props.mauerlat && tool === 'mauerlat' &&
+          props.mauerlat.band.map((r, i) => {
+            const a = S({ x: r.x0, y: r.y0 });
+            const b = S({ x: r.x1, y: r.y1 });
+            return <rect key={`mb${i}`} x={a.x} y={a.y} width={b.x - a.x} height={b.y - a.y} className="mauerlat-band" />;
+          })}
+        {props.mauerlat?.segs.map((g) => {
+          const a = S(g.a);
+          const b = S(g.b);
+          const sel = selection?.kind === 'mauerlat' && selection.id === g.id;
+          return (
+            <g key={`ms${g.id}`} data-mauerlat={g.id} className={`mauerlat-seg${sel ? ' selected' : ''}`}>
+              <line
+                x1={a.x}
+                y1={a.y}
+                x2={b.x}
+                y2={b.y}
+                style={{ strokeWidth: Math.max(4, props.mauerlat!.width * view.scale) }}
+              />
+            </g>
+          );
+        })}
+        {tool === 'mauerlat' && lineStart && aux && !samePoint(lineStart, aux.pt) && (
+          <g className="mauerlat-seg preview">
+            <line
+              x1={S(lineStart).x}
+              y1={S(lineStart).y}
+              x2={S(aux.pt).x}
+              y2={S(aux.pt).y}
+              style={{ strokeWidth: Math.max(4, (props.mauerlat?.width ?? 150) * view.scale) }}
+            />
+            <Dimension
+              a={S(lineStart)}
+              b={S(aux.pt)}
+              offset={16}
+              text={String(Math.round(dist(lineStart, aux.pt)))}
+              muted={false}
+              accent
+            />
+          </g>
+        )}
+        {tool === 'mauerlat' && aux && <SnapMarker p={S(aux.pt)} kind={aux.kind} />}
         {props.columns.map((c) => {
           const a = S({ x: c.x - c.w / 2, y: c.y - c.d / 2 });
           const b = S({ x: c.x + c.w / 2, y: c.y + c.d / 2 });
@@ -967,7 +1035,7 @@ export function PlanEditor(props: Props) {
         </div>
       )}
       <div className="plan-hint">
-        {hint(tool, tool === 'line' ? !!lineStart : tool === 'ruler' ? !!ruler && !ruler.b : !!chain)}
+        {hint(tool, tool === 'line' || tool === 'mauerlat' ? !!lineStart : tool === 'ruler' ? !!ruler && !ruler.b : !!chain)}
       </div>
     </div>
   );
@@ -1037,6 +1105,11 @@ function RulerView({ a, b, S }: { a: Point; b: Point; S: (p: Point) => Point }) 
 }
 
 function hint(tool: Tool, drawing: boolean) {
+  if (tool === 'mauerlat') {
+    return drawing
+      ? 'Клик — следующая точка · Shift — под любым углом · Esc / ПКМ / двойной клик — закончить'
+      : 'Клик — начать отрезок мауэрлата (например, от периметра к колонне) · прилипает к оси мауэрлата, колоннам, углам · ПКМ по отрезку в «Выборе» — длина, удалить';
+  }
   if (tool === 'column') {
     return 'Клик — поставить колонну (прилипает к углам и осям стен) · в стене блоки под колонну вырезаются · в «Выборе» колонну можно тянуть, ПКМ — размеры';
   }

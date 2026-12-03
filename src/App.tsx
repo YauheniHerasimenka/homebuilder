@@ -59,6 +59,8 @@ import { SlabPanel } from './ui/SlabPanel';
 import { Panel, PanelInMenu } from './ui/Panel';
 import { DEFAULT_COLORS, type Object3D } from './ui/Viewer3D';
 import { ColorField } from './ui/ColorField';
+import { computeMauerlat, DEFAULT_MAUERLAT, type MauerlatSettings } from './core/mauerlat';
+import { MauerlatPanel } from './ui/MauerlatPanel';
 import { PlanEditor, type Selection, type Tool } from './ui/PlanEditor';
 import { downloadEstimatePdf } from './export/estimatePdf';
 import { Results } from './ui/Results';
@@ -90,6 +92,7 @@ interface Config {
   screed: ScreedSettings;
   heating: HeatingSettings;
   columns: ColumnSettings;
+  mauerlat: MauerlatSettings;
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -113,6 +116,7 @@ const DEFAULT_CONFIG: Config = {
   screed: DEFAULT_SCREED,
   heating: DEFAULT_HEATING,
   columns: DEFAULT_COLUMNS,
+  mauerlat: DEFAULT_MAUERLAT,
 };
 
 function sampleProject(block: BlockSize): Project {
@@ -263,9 +267,38 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [walls, openings, cfg, columns],
   );
+  /** Верх стен с армопоясом (от низа кладки) — на нём лежит мауэрлат */
+  const wallTop = estimate.rings.length ? Math.max(...estimate.rings.map((r) => r.rect.y1)) : cfg.height;
+  const mauerlatCfg = useMemo(() => ({ ...DEFAULT_MAUERLAT, ...cfg.mauerlat }), [cfg.mauerlat]);
+  const mauerlat = useMemo(
+    () => computeMauerlat(walls, estimate.geometry, mauerlatCfg, project.mauerlatSegs ?? []),
+    [walls, estimate.geometry, mauerlatCfg, project.mauerlatSegs],
+  );
+  function addMauerlatSeg(a: Point, b: Point) {
+    history.set((p) => ({
+      ...p,
+      mauerlatSegs: [...(p.mauerlatSegs ?? []), { id: nextId(p.mauerlatSegs ?? []), a, b }],
+    }));
+  }
+  function updateMauerlatSeg(id: number, len: number) {
+    history.set((p) => ({
+      ...p,
+      mauerlatSegs: (p.mauerlatSegs ?? []).map((g) => {
+        if (g.id !== id) return g;
+        const cur = Math.hypot(g.b.x - g.a.x, g.b.y - g.a.y) || 1;
+        const k = len / cur;
+        return { ...g, b: { x: g.a.x + (g.b.x - g.a.x) * k, y: g.a.y + (g.b.y - g.a.y) * k } };
+      }),
+    }));
+  }
+  function deleteMauerlatSeg(id: number) {
+    history.set((p) => ({ ...p, mauerlatSegs: (p.mauerlatSegs ?? []).filter((g) => g.id !== id) }));
+    setSelection(null);
+    setMenu(null);
+  }
   const columnsCalc = useMemo(
-    () => computeColumns(columns, walls, estimate.geometry, cfg.height, colCfg, cfg.rebar.stockLength),
-    [columns, walls, estimate.geometry, cfg.height, colCfg, cfg.rebar.stockLength],
+    () => computeColumns(columns, walls, estimate.geometry, cfg.height, colCfg, cfg.rebar.stockLength, wallTop),
+    [columns, walls, estimate.geometry, cfg.height, colCfg, cfg.rebar.stockLength, wallTop],
   );
   function addColumn(pt: Point) {
     // в стене — по толщине стены, иначе — размер по умолчанию
@@ -553,6 +586,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
         ring: { settings: cfg.ring, result: ring },
         ringFormwork: { settings: cfg.ringFormwork, result: ringFormwork },
         screed: { settings: screedCfg, result: screed },
+        mauerlat: mauerlat ? { settings: mauerlatCfg, result: mauerlat } : undefined,
         columns: columnsCalc ? { settings: colCfg, result: columnsCalc, count: columns.length } : undefined,
         heating: heating ? { settings: heatingCfg, result: heating, pipeDiameter: screedCfg.pipeDiameter } : undefined,
       });
@@ -632,6 +666,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
     else if (selection.kind === 'slab') deleteSlab(selection.id);
     else if (selection.kind === 'line') deleteLine(selection.id);
     else if (selection.kind === 'column') deleteColumn(selection.id);
+    else if (selection.kind === 'mauerlat') deleteMauerlatSeg(selection.id);
     else deleteOpening(selection.id);
   }
 
@@ -659,7 +694,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
         e.preventDefault();
         return;
       }
-      const tools: Record<string, Tool> = { KeyV: 'select', KeyW: 'wall', KeyO: 'window', KeyD: 'door', KeyP: 'slab', KeyL: 'line', KeyR: 'ruler', KeyC: 'column' };
+      const tools: Record<string, Tool> = { KeyV: 'select', KeyW: 'wall', KeyO: 'window', KeyD: 'door', KeyP: 'slab', KeyL: 'line', KeyR: 'ruler', KeyC: 'column', KeyM: 'mauerlat' };
       if (tools[e.code]) setTool(tools[e.code]);
     };
     window.addEventListener('keydown', onKey);
@@ -668,6 +703,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
 
   const menuWall = menu?.sel.kind === 'wall' ? walls.find((w) => w.id === menu.sel.id) : undefined;
   const menuSlab = menu?.sel.kind === 'slab' ? slabs.find((x) => x.id === menu.sel.id) : undefined;
+  const menuMl = menu?.sel.kind === 'mauerlat' ? (project.mauerlatSegs ?? []).find((g) => g.id === menu.sel.id) : undefined;
   const menuColumn = menu?.sel.kind === 'column' ? columns.find((x) => x.id === menu.sel.id) : undefined;
   const menuLine = menu?.sel.kind === 'line' ? lines.find((x) => x.id === menu.sel.id) : undefined;
   const menuOpening = menu?.sel.kind === 'opening' ? project.openings.find((o) => o.id === menu.sel.id) : undefined;
@@ -690,6 +726,12 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
           onChange={setC('masonryRebar')}
         />
         <RingPanel settings={cfg.ring} result={ring} show3d={showRing} onShow3d={setShowRing} onChange={setC('ring')} />
+        <MauerlatPanel
+          settings={mauerlatCfg}
+          result={mauerlat}
+          onChange={setC('mauerlat')}
+          onDraw={() => setTool('mauerlat')}
+        />
         {cfg.ring.enabled && (
           <RingFormworkPanel
             settings={cfg.ringFormwork}
@@ -948,6 +990,16 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 onAddLine={addLine}
                 columns={columns}
                 onAddColumn={addColumn}
+                mauerlat={
+                  mauerlatCfg.enabled
+                    ? {
+                        band: mauerlat?.rects ?? [],
+                        segs: project.mauerlatSegs ?? [],
+                        width: mauerlatCfg.kind === 'beam' ? mauerlatCfg.beamWidth : mauerlatCfg.boardWidth,
+                      }
+                    : null
+                }
+                onAddMauerlat={addMauerlatSeg}
                 onColumnMove={(id, pt, commit) => {
                   if (commit) {
                     setColumnDraft(null);
@@ -998,7 +1050,11 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 openingData={openingData}
                 foundation={foundation}
                 rebarLines={showRebar && rebar ? rebar.lines : null}
-                columns={columns.map((c) => ({ id: c.id, rect: columnRect(c), height: c.height ?? cfg.height }))}
+                columns={columns.map((c) => ({
+                  id: c.id,
+                  rect: columnRect(c),
+                  height: columnsCalc?.items.find((i) => i.id === c.id)?.height ?? c.height ?? cfg.height,
+                }))}
                 selectedColumnId={selection?.kind === 'column' ? selection.id : null}
                 onSelectColumn={(id) => select({ kind: 'column', id })}
                 onColumnMenu={(id, x, y) => openMenu({ kind: 'column', id }, x, y)}
@@ -1060,6 +1116,22 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                   setObjMenu({ kind, x, y });
                 }}
                 colors={sceneColors}
+                mauerlat={
+                  mauerlat
+                    ? {
+                        rects: mauerlat.rects,
+                        segs: mauerlat.segs,
+                        width: mauerlat.width,
+                        wp: mauerlatCfg.waterproofing ? 4 : 0,
+                        wpMargin: mauerlatCfg.wpMargin,
+                        y: wallTop,
+                        layers:
+                          mauerlat.kind === 'beam'
+                            ? [mauerlat.height]
+                            : Array.from({ length: mauerlatCfg.boards }, () => mauerlatCfg.boardThickness),
+                      }
+                    : null
+                }
                 showCuts={showCuts.on}
                 onShowCuts={(on) => setShowCuts({ on })}
                 onOpeningDrag={setDraft}
@@ -1145,6 +1217,7 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 </>
               )}
               {objMenu.kind === 'ring' && colorRow('Цвет армопояса', 'ring', DEFAULT_COLORS.ring)}
+              {objMenu.kind === 'mauerlat' && colorRow('Цвет мауэрлата', 'mauerlat', DEFAULT_COLORS.mauerlat)}
             </div>
             {objMenu.kind === 'foundation' && (
               <FoundationPanel
@@ -1168,10 +1241,40 @@ export default function App({ projectId, projectName, projectMenu, onSaved }: Ap
                 onSeeThrough={setFloorSeeThrough}
               />
             )}
+            {objMenu.kind === 'mauerlat' && (
+              <MauerlatPanel settings={mauerlatCfg} result={mauerlat} onChange={setC('mauerlat')} />
+            )}
             {objMenu.kind === 'ring' && (
               <RingPanel settings={cfg.ring} result={ring} show3d={showRing} onShow3d={setShowRing} onChange={setC('ring')} />
             )}
           </PanelInMenu.Provider>
+        </ContextMenu>
+      )}
+      {menu && menuMl && (
+        <ContextMenu key={`ml${menuMl.id}`} x={menu.x} y={menu.y} onClose={closeMenu}>
+          <div className="wall-panel">
+            <div className="panel-title">
+              <h2>Мауэрлат (отрезок {menuMl.id})</h2>
+              <button type="button" className="icon" onClick={closeMenu} aria-label="Закрыть">
+                ×
+              </button>
+            </div>
+            <NumberField
+              label="Длина по оси"
+              value={Math.round(Math.hypot(menuMl.b.x - menuMl.a.x, menuMl.b.y - menuMl.a.y))}
+              onChange={(v) => updateMauerlatSeg(menuMl.id, v)}
+              min={100}
+              max={50000}
+            />
+            <p className="muted small">
+              Сечение и крепёж — как у мауэрлата в панели «Кровля: мауэрлат». Длина считается по оси, в 3D отрезок
+              заходит на полширины в периметр и на колонну.
+            </p>
+            <button type="button" className="delete-wall" onClick={() => deleteMauerlatSeg(menuMl.id)}>
+              Удалить отрезок
+            </button>
+            <div className="color-block">{colorRow('Цвет мауэрлата', 'mauerlat', DEFAULT_COLORS.mauerlat)}</div>
+          </div>
         </ContextMenu>
       )}
       {menu && menuColumn && (

@@ -84,6 +84,8 @@ export function computeColumns(
   defaultHeight: number,
   s: ColumnSettings,
   stockLength: number,
+  /** Высота по умолчанию у отдельно стоящей колонны — до верха армопояса (под мауэрлат) */
+  freeHeight = defaultHeight,
 ): ColumnsResult | null {
   if (!columns.length) return null;
   const items: ColumnCalc[] = [];
@@ -94,7 +96,11 @@ export function computeColumns(
   let stirM = 0;
 
   for (const c of columns) {
-    const h = c.height ?? defaultHeight;
+    const inWall = walls.some((w) => {
+      const g = geometry.get(w.id);
+      return g && columnInWall(c, g, 1);
+    });
+    const h = c.height ?? (inWall ? defaultHeight : freeHeight);
     let wallId: number | null = null;
     let alongInWall = 0;
     for (const w of walls) {

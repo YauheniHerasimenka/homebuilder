@@ -34,7 +34,7 @@ export function ColumnPanel({ column: c, calc, defaultHeight, onChange, onDelete
           checked={!own}
           onChange={(e) => onChange({ ...c, height: e.target.checked ? null : defaultHeight })}
         />
-        Высота как у кладки ({defaultHeight} мм)
+        Высота по умолчанию ({calc && !own ? calc.height : defaultHeight} мм{calc?.wallId == null ? ', до верха армопояса' : ', как у кладки'})
       </label>
       {own && (
         <NumberField label="Высота" value={c.height!} onChange={(h) => onChange({ ...c, height: h })} min={300} max={20000} />

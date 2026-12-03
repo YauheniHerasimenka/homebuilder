@@ -40,6 +40,7 @@ export const DEFAULT_COLORS = {
   column: '#8d9196',
   window: '#7fb8e8',
   door: '#9c6b43',
+  mauerlat: '#c9a26b',
 };
 
 export const KIND_LABELS: Record<PieceKind, string> = {
@@ -85,6 +86,17 @@ interface Props {
   onOpeningDragEnd: (op: Opening | null) => void;
   /** ПКМ по фундаменту, гидроизоляции, полу, армопоясу — настройки раздела */
   onObjectMenu: (kind: Object3D, clientX: number, clientY: number) => void;
+  /** Мауэрлат: полоса на плане, низ (от низа кладки), слои по высоте */
+  mauerlat: {
+    rects: PlanRect[];
+    segs: { a: Point; b: Point }[];
+    width: number;
+    y: number;
+    layers: number[];
+    /** Гидроизоляция под мауэрлатом: толщина и выпуск с каждой стороны, мм (0 — нет) */
+    wp: number;
+    wpMargin: number;
+  } | null;
   /** Свои цвета объектов */
   colors: SceneColors;
   /** Подсвечивать подрезки цветом */
@@ -106,13 +118,14 @@ interface Bounds {
 }
 
 /** Общие объекты в 3D, у которых меню — настройки раздела */
-export type Object3D = 'foundation' | 'baseCourse' | 'screed' | 'ring';
+export type Object3D = 'foundation' | 'baseCourse' | 'screed' | 'ring' | 'mauerlat';
 
 const OBJECT_LABELS: Record<Object3D, string> = {
   foundation: 'Фундаментная плита',
   baseCourse: 'Гидроизоляция и раствор под первым рядом',
   screed: 'Пол: утеплитель и стяжка',
   ring: 'Монолитный армопояс',
+  mauerlat: 'Мауэрлат',
 };
 
 type Hover =
@@ -234,6 +247,16 @@ export function Viewer3D(props: Props) {
             color={props.colors.columns?.[c.id] ?? DEFAULT_COLORS.column}
           />
         ))}
+        {props.mauerlat && (
+          <Pick kind="mauerlat" {...pick}>
+            <Mauerlat3D
+              m={props.mauerlat}
+              hl={hl('mauerlat')}
+              color={props.colors.mauerlat ?? DEFAULT_COLORS.mauerlat}
+              wpColor={props.colors.waterproof ?? DEFAULT_COLORS.waterproof}
+            />
+          </Pick>
+        )}
         <Pick kind="ring" {...pick}>
           <MonolithRings
             rings={props.rings}
@@ -467,6 +490,64 @@ function Column3D({
       <meshStandardMaterial color={color} roughness={0.9} {...(hover && !selected ? HL : NO_HL)} />
       <Edges color={selected ? '#2f6fd1' : '#5d6166'} />
     </mesh>
+  );
+}
+
+/** Мауэрлат: брус или пакет досок (каждый слой — отдельным брусом с рёбрами) */
+function Mauerlat3D({
+  m,
+  hl,
+  color,
+  wpColor,
+}: {
+  m: NonNullable<Props['mauerlat']>;
+  hl: boolean;
+  color: string;
+  wpColor: string;
+}) {
+  let y = m.y + m.wp;
+  const layers = m.layers.map((h) => {
+    const y0 = y;
+    y += h;
+    return { y0, h };
+  });
+  /** Прямоугольник и ручные отрезки (в виде повёрнутых брусков) одной высоты */
+  const piece = (key: string, y0: number, h: number, grow: number, mat: ReactNode, edges?: string) => [
+    ...m.rects.map((r, i) => (
+      <mesh
+        key={`${key}r${i}`}
+        position={[((r.x0 + r.x1) / 2) * MM, (y0 + h / 2) * MM, ((r.y0 + r.y1) / 2) * MM]}
+        scale={[(r.x1 - r.x0 + 2 * grow) * MM, h * MM, (r.y1 - r.y0 + 2 * grow) * MM]}
+      >
+        <boxGeometry args={[1, 1, 1]} />
+        {mat}
+        {edges && <Edges color={edges} />}
+      </mesh>
+    )),
+    ...m.segs.map((g, i) => {
+      const len = Math.hypot(g.b.x - g.a.x, g.b.y - g.a.y);
+      // продлеваем на полширины — чтобы отрезок заходил в периметр/на колонну целиком
+      return (
+        <mesh
+          key={`${key}s${i}`}
+          position={[((g.a.x + g.b.x) / 2) * MM, (y0 + h / 2) * MM, ((g.a.y + g.b.y) / 2) * MM]}
+          rotation={[0, -Math.atan2(g.b.y - g.a.y, g.b.x - g.a.x), 0]}
+          scale={[(len + m.width + 2 * grow) * MM, h * MM, (m.width + 2 * grow) * MM]}
+        >
+          <boxGeometry args={[1, 1, 1]} />
+          {mat}
+          {edges && <Edges color={edges} />}
+        </mesh>
+      );
+    }),
+  ];
+  const wood = <meshStandardMaterial color={color} roughness={0.85} {...(hl ? HL : NO_HL)} />;
+  return (
+    <group>
+      {m.wp > 0 &&
+        piece('wp', m.y, m.wp, m.wpMargin, <meshStandardMaterial color={wpColor} roughness={1} {...(hl ? HL : NO_HL)} />)}
+      {layers.flatMap(({ y0, h }, li) => piece(`l${li}`, y0, h - 1, 0, wood, '#8a6a3c'))}
+    </group>
   );
 }
 

@@ -84,7 +84,7 @@ export function readProject(id: string): Project | null {
   if (!raw) return null;
   try {
     const p = JSON.parse(raw);
-    return { walls: p.walls ?? [], openings: p.openings ?? [], slabs: p.slabs ?? [], lines: p.lines ?? [], collector: p.collector ?? null, noHeating: p.noHeating ?? [], columns: p.columns ?? [], colors: p.colors ?? {} };
+    return { walls: p.walls ?? [], openings: p.openings ?? [], slabs: p.slabs ?? [], lines: p.lines ?? [], collector: p.collector ?? null, noHeating: p.noHeating ?? [], columns: p.columns ?? [], colors: p.colors ?? {}, mauerlatSegs: p.mauerlatSegs ?? [] };
   } catch {
     return null;
   }
@@ -175,7 +175,7 @@ export function parseProjectFile(text: string): ProjectFile {
     version: 1,
     name: typeof f.name === 'string' && f.name.trim() ? f.name.trim() : 'Проект из файла',
     savedAt: f.savedAt ?? '',
-    project: { walls: f.project.walls, openings: f.project.openings ?? [], slabs: f.project.slabs ?? [], lines: f.project.lines ?? [], collector: f.project.collector ?? null, noHeating: f.project.noHeating ?? [], columns: f.project.columns ?? [], colors: f.project.colors ?? {} },
+    project: { walls: f.project.walls, openings: f.project.openings ?? [], slabs: f.project.slabs ?? [], lines: f.project.lines ?? [], collector: f.project.collector ?? null, noHeating: f.project.noHeating ?? [], columns: f.project.columns ?? [], colors: f.project.colors ?? {}, mauerlatSegs: f.project.mauerlatSegs ?? [] },
     cfg: f.cfg,
     presets: Array.isArray(f.presets) ? f.presets : [],
   };

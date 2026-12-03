@@ -1132,3 +1132,28 @@ body.resizing * {
   gap: 4px;
   cursor: pointer;
 }
+
+/* мауэрлат на плане */
+.mauerlat-band {
+  fill: #c9a26b;
+  fill-opacity: 0.35;
+  stroke: #8a6a3c;
+  stroke-width: 0.8;
+  pointer-events: none;
+}
+.mauerlat-seg line {
+  stroke: #c9a26b;
+  stroke-opacity: 0.85;
+  stroke-linecap: square;
+  cursor: pointer;
+}
+.mauerlat-seg:hover line,
+.mauerlat-seg.selected line {
+  stroke: var(--accent);
+}
+.mauerlat-seg.preview {
+  pointer-events: none;
+}
+.mauerlat-seg.preview line {
+  stroke-opacity: 0.6;
+}

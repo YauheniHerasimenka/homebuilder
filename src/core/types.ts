@@ -100,6 +100,7 @@ export interface SceneColors {
   insulation?: string;
   screed?: string;
   ring?: string;
+  mauerlat?: string;
 }
 
 export interface Project {
@@ -113,6 +114,8 @@ export interface Project {
   noHeating?: Point[];
   columns?: Column[];
   colors?: SceneColors;
+  /** Мауэрлат, нарисованный вручную (добавляется к периметру) */
+  mauerlatSegs?: { id: number; a: Point; b: Point }[];
 }
 
 export interface WallInput {

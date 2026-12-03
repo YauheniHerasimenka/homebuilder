@@ -4,6 +4,7 @@ import type { ProjectEstimate } from '../core/estimate';
 import type { ScreedResult, ScreedSettings } from '../core/screed';
 import type { HeatingResult, HeatingSettings } from '../core/heating';
 import type { ColumnSettings, ColumnsResult } from '../core/columns';
+import type { MauerlatResult, MauerlatSettings } from '../core/mauerlat';
 import type { FormworkResult, FormworkSettings, RingFormworkResult, RingFormworkSettings } from '../core/formwork';
 import type { FoundationResult, FoundationSettings } from '../core/foundation';
 import type { MasonryRebarResult, MasonryRebarSettings } from '../core/masonryRebar';
@@ -29,6 +30,7 @@ export interface EstimateBundle {
   screed?: { settings: ScreedSettings; result: ScreedResult | null };
   heating?: { settings: HeatingSettings; result: HeatingResult; pipeDiameter: number };
   columns?: { settings: ColumnSettings; result: ColumnsResult; count: number };
+  mauerlat?: { settings: MauerlatSettings; result: MauerlatResult };
 }
 
 const nf = (d: number) => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: d, minimumFractionDigits: d });
@@ -120,6 +122,11 @@ export function buildEstimateDoc(b: EstimateBundle): TDocumentDefinitions {
     concrete += mr.lintelConcreteM3;
     concreteParts.push(`перемычки ${n2(mr.lintelConcreteM3)}`);
   }
+  if (b.mauerlat) {
+    const { settings: ms, result: mr2 } = b.mauerlat;
+    summary.push([`Мауэрлат: ${mr2.pieceLabel}`, n0(mr2.pieces), 'шт', `${n2(mr2.volumeM3)} м³`]);
+    summary.push([`Шпилька М${ms.studD}`, n0(mr2.studRods), 'шт', `по ${ms.studStock} мм, нарезать ${mr2.studs} × ${mr2.studLength} мм`]);
+  }
   if (b.columns) {
     concrete += b.columns.result.concreteToBuyM3;
     concreteParts.push(`колонны ${n2(b.columns.result.concreteToBuyM3)}`);
@@ -180,6 +187,20 @@ export function buildEstimateDoc(b: EstimateBundle): TDocumentDefinitions {
     if (ss.damper) rows.push(['Демпферная лента', n1(sc.damperM), 'м', `${sc.damperRolls} рул. по ${ss.damperRollM} м`]);
     if (ss.heated && ss.mesh) rows.push(['Сетка под трубы', n0(sc.meshCards), 'карт', `${ss.meshLength}×${ss.meshWidth}`]);
     sections.push(section(`Пол: утеплитель и стяжка (пирог ${sc.buildUp} мм)`, rows));
+  }
+
+  if (b.mauerlat) {
+    const { settings: ms, result: m } = b.mauerlat;
+    const rows: Row[] = [
+      [m.pieceLabel, n0(m.pieces), 'шт', `${n1(m.lengthM)} м по периметру, ${n2(m.volumeM3)} м³, запас ${ms.reservePct}%`],
+      [`Шпилька М${ms.studD}`, n0(m.studs), 'шт', `по ${m.studLength} мм (${m.studRods} шп. по ${ms.studStock} мм), шаг ${ms.studStep}`],
+      ['Гайки', n0(m.nuts), 'шт', ''],
+      ['Шайбы широкие', n0(m.washers), 'шт', ''],
+    ];
+    if (ms.kind === 'boards') rows.push(['Гвозди/саморезы для сшивки досок', n0(m.fasteners), 'шт', `через ${ms.fastenerStep} мм`]);
+    if (ms.waterproofing) rows.push(['Гидроизоляция под мауэрлат', n1(m.wpLengthM), 'м', `${m.wpRolls} рул.`]);
+    if (ms.antiseptic) rows.push(['Антисептик', n1(m.antisepticL), 'л', '']);
+    sections.push(section(`Мауэрлат (${ms.kind === 'beam' ? 'брус' : `${ms.boards} доски`} ${m.width}×${m.height})`, rows));
   }
 
   if (b.columns) {
